@@ -5,6 +5,7 @@ because their rows are reference data owned by seed_lookups and the admin.
 """
 
 from rest_framework import serializers
+from django.core.validators import MinValueValidator, MaxValueValidator
 
 from apps.accounts.models import LGUUnit
 from apps.rides.models import Ride, RideLeg, RideModeLookup, Location
@@ -22,8 +23,23 @@ class LGUUnitSerializer(serializers.ModelSerializer):
 class LocationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Location
-        fields = ["id", "latitude", "longitude", "address", "created_at"]
-        read_only_fields = ["id", "created_at"]
+        fields = ["id", "street", "barangay", "city", "province", "landmark",
+                  "latitude", "longitude"]
+        read_only_fields = ["id"]
+        extra_kwargs = {
+            "latitude": {
+                "validators": [
+                    MinValueValidator(-90),
+                    MaxValueValidator(90),
+                ]
+            },
+            "longitude": {
+                "validators": [
+                    MinValueValidator(-180),
+                    MaxValueValidator(180),
+                ]
+            },
+        }
 
 
 class RideModeSerializer(serializers.ModelSerializer):
@@ -58,12 +74,13 @@ class RidePreviewSerializer(serializers.Serializer):
 
 class RideLegSerializer(serializers.ModelSerializer):
     mode = RideModeSerializer(read_only=True)
+    origin = LocationSerializer(source="origin_location", read_only=True)
+    destination = LocationSerializer(source="dest_location", read_only=True)
 
     class Meta:
         model = RideLeg
-        fields = ["id", "leg_no", "mode", "pickup", "dropoff",
-                  "distance_km", "fare_amount", "surge_multiplier",
-                  "started_at", "completed_at"]
+        fields = ["id", "leg_no", "mode", "origin", "destination",
+                  "distance_km", "fare", "surge", "status"]
         read_only_fields = fields
 
 
@@ -80,8 +97,7 @@ class RideSerializer(serializers.ModelSerializer):
                   "pickup", "dropoff", "status", "fare_amount",
                   "surge_multiplier", "is_pakyawan", "payment_method_code",
                   "match_id", "cancellation_reason", "cancellation_fee",
-                  "requested_at", "matched_at", "started_at", "completed_at",
-                  "cancelled_at", "legs"]
+                  "request_time", "matched_at", "ended_at", "legs"]
         read_only_fields = fields
 
 

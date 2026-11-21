@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Goal** | A `RideService` that orchestrates the end-to-end ride state machine — REQUESTED → MATCHED → EN_ROUTE → ONGOING → COMPLETED — with fare preview, driver matching, and a cancellation policy that returns a `CancelResult` value object |
+| **Goal** | A `RideService` that orchestrates the end-to-end ride state machine — REQUESTED → MATCHED → DRIVER_EN_ROUTE → ONGOING → COMPLETED — with fare preview, driver matching, and a cancellation policy that returns a `CancelResult` value object |
 | **Day / Time** | Day 19 (Tue 24 Nov) · ~4 hours |
 | **Prerequisites** | [Step 3.03](03-fare-calculator.md) — `FareCalculator` + `FareBreakdown`; [Step 3.04](04-matching-engine.md) — `MatchingEngine` + `MatchResult`; `/api/modes/<code>/` for mode data |
 | **Traces to** | Milestone M3's "booking" criterion · `mock1_home.png` (request ride) · `mock2_match.png` (driver matched) · `mock3_payment.png` (fare breakdown) · D-43 (timeout), D-62 (rates as data), D-64 (booking fee), D-66 (surge on leg) |
-| **Produces** | `apps/rides/services.py` (append `RideService`, `CancelResult`, `RidePreview`), `apps/rides/serializers.py` (add `RideRequestSerializer`, `RideSerializer`), `apps/rides/views.py` (add `RideViewSet`), `apps/rides/urls.py`, `tests/test_ride_service.py` |
+| **Produces** | `apps/rides/services.py` (append `RideService`, `CancelResult`, `RidePreview`), `apps/rides/serializers.py` (add `RideRequestSerializer`, `RideSerializer`, `CompleteRideSerializer`), `apps/rides/views.py` (add `RideViewSet`), `apps/rides/urls.py`, `tests/test_ride_service.py`, model migrations for `Ride` and `Driver` |
 
 ---
 
@@ -26,21 +26,18 @@ The class diagram has a `RideService` with these public methods:
 And the **state machine** that every ride follows:
 
 ```
-REQUESTED → MATCHED → EN_ROUTE → ONGOING → COMPLETED
-    ↓          ↓          ↓          ↓
- CANCELLED  CANCELLED  CANCELLED  CANCELLED
+REQUESTED → MATCHED → DRIVER_EN_ROUTE → ONGOING → COMPLETED
+    ↓          ↓          ↓               ↓
+ CANCELLED  CANCELLED  CANCELLED       CANCELLED
 ```
-
-**Why a service class?**
-- The ride lifecycle is the central orchestration point. It calls `FareCalculator` (Step 3.03) for the preview and the persisted fare, and `MatchingEngine` (Step 3.04) for dispatch.
-- Views must stay thin — they validate input, call the service, return the result.
-- The cancellation policy (fee/refund) is business logic that belongs in one place, not scattered across views.
 
 **Key design decisions:**
 - `preview_fare()` is a pure calculation — no DB writes. The passenger sees the fare before committing.
 - `request_ride()` creates the `Ride` in `REQUESTED` state, computes the fare (using the *estimated* distance from the routing engine — for the MVP we accept a `distance_km` input), and calls `MatchingEngine.find_drivers()`.
 - The **matching is asynchronous**. `request_ride()` returns the `Ride` immediately with `status=REQUESTED` and `match_id`. The passenger polls `GET /api/rides/{id}/match-state/` (which calls `MatchingEngine.get_match_state()`) until `MATCHED` or `TIMED_OUT`.
 - `CancelResult` is a value object (like `FareBreakdown`) — it describes *what happened*: `fee_charged`, `refund_amount`, `reason`, `cancelled_by` (PASSENGER/DRIVER/SYSTEM). No exceptions for expected flows.
+
+> ⚠️ **Model Field Names**: The existing `Ride` model uses `pickup_location`/`dropoff_location` (not `pickup`/`dropoff`), `fare_amount` (was `fare_estimate`), and does NOT have `is_pakyawan`, `payment_method_code`, `surge_multiplier`, `cancellation_reason`, `cancellation_fee`, `match_id` — these must be added via migration. `RideLeg` uses `origin_location`/`dest_location`/`fare` (not `pickup`/`dropoff`/`fare_amount`). `RideStatus` enum uses `DRIVER_EN_ROUTE` (not `EN_ROUTE`).
 
 ---
 
@@ -50,7 +47,7 @@ REQUESTED → MATCHED → EN_ROUTE → ONGOING → COMPLETED
 |------------|-------------------|----------------|------------------|
 | REQUESTED | No fee, full refund if prepaid | N/A | No fee |
 | MATCHED | ₱50 fee (platform keeps, driver gets ₱0) | No fee, driver penalty flag | N/A |
-| EN_ROUTE | Full fare charged (driver gets driver_share) | Full fare to passenger, driver penalty | N/A |
+| DRIVER_EN_ROUTE | Full fare charged (driver gets driver_share) | Full fare to passenger, driver penalty | N/A |
 | ONGOING | Full fare | Full fare, driver penalty | N/A |
 | COMPLETED | Not allowed | Not allowed | N/A |
 
@@ -89,7 +86,66 @@ Commit the Step 3.04 work first if it is still uncommitted.
 
 ---
 
-### 1. Add the ride service classes (~60 min)
+### 1. Add model fields and migrations (~15 min)
+
+**The existing `Ride` model is missing several fields that the service code expects.** You must add these fields and create migrations before running the service code.
+
+**In VS Code — Edit `backend/apps/rides/models.py`:**
+
+1. Open `backend/apps/rides/models.py`
+2. Locate the `Ride` class (around line 94)
+3. **Add these fields** after `leg_count` (around line 154):
+
+```python
+fare_amount = models.DecimalField(
+    max_digits=10, decimal_places=2, default=0
+)
+
+# Cancellation
+cancellation_reason = models.CharField(max_length=50, null=True, blank=True)
+cancellation_fee = models.DecimalField(
+    max_digits=10, decimal_places=2, default=0
+)
+
+# Ride attributes
+is_pakyawan = models.BooleanField(default=False)
+payment_method_code = models.CharField(max_length=20, default="CASH")
+surge_multiplier = models.DecimalField(
+    max_digits=4, decimal_places=2, default=Decimal("1.00")
+)
+
+# Matching
+match_id = models.UUIDField(null=True, blank=True, db_column="match_id")
+```
+
+> **Note**: The existing `fare_estimate` field should be **removed** (or renamed to `fare_amount`). The migration will handle this.
+
+4. Add `from decimal import Decimal` at the top imports if not present.
+
+**In VS Code — Edit `backend/apps/accounts/models.py`:**
+
+1. Open `backend/apps/accounts/models.py`
+2. Locate the `Driver` class (around line 175)
+3. **Add this field** after `total_trips` (around line 197):
+
+```python
+# Flag set when driver cancels a matched ride — ops team reviews later.
+cancellation_penalty_flag = models.BooleanField(default=False)
+```
+
+**Create and apply migrations:**
+
+```powershell
+# From backend directory
+python manage.py makemigrations rides
+python manage.py migrate rides
+python manage.py makemigrations accounts
+python manage.py migrate accounts
+```
+
+---
+
+### 2. Add the ride service classes (~60 min)
 
 **In VS Code — Edit `backend/apps/rides/services.py`:**
 
@@ -102,6 +158,13 @@ Commit the Step 3.04 work first if it is still uncommitted.
 
 ```python
 # ── Ride lifecycle service ────────────────────────────────────────
+# NOTE: This uses CORRECT model field names:
+# - Ride: pickup_location, dropoff_location, fare_amount, is_pakyawan,
+#   payment_method_code, surge_multiplier, cancellation_reason,
+#   cancellation_fee, match_id
+# - RideLeg: origin_location, dest_location, fare (NOT pickup/dropoff/fare_amount)
+# - RideStatus enum: DRIVER_EN_ROUTE (NOT EN_ROUTE)
+# - Driver: cancellation_penalty_flag
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
@@ -111,6 +174,7 @@ from typing import Optional
 
 from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location
 from apps.accounts.models import Driver, Passenger
+# Import from THIS module (already defined above)
 from apps.rides.services import FareCalculator, FareBreakdown, MatchingEngine, MatchResult, MatchStatus
 
 
@@ -165,7 +229,7 @@ class RideService:
     2. request_ride() → creates Ride (REQUESTED), calls MatchingEngine.find_drivers()
     3. Passenger polls /match-state/ → MATCHED / TIMED_OUT / NO_DRIVERS
     4. accept_match() → Ride → MATCHED, driver assigned
-    5. start_ride() → Ride → EN_ROUTE (driver en route to pickup)
+    5. start_ride() → Ride → DRIVER_EN_ROUTE (driver en route to pickup)
     6. arrive_at_pickup() → Ride → ONGOING (passenger aboard)
     7. complete_ride() → Ride → COMPLETED
     8. cancel_ride() at any state → CancelResult
@@ -174,8 +238,8 @@ class RideService:
     # Cancellation fee schedule (could move to PLATFORM_CONFIG later)
     CANCEL_FEE_REQUESTED = Decimal("0.00")
     CANCEL_FEE_MATCHED = Decimal("50.00")
-    CANCEL_FEE_EN_ROUTE = Decimal("0.00")      # full fare charged via logic below
-    CANCEL_FEE_ONGOING = Decimal("0.00")       # full fare charged via logic below
+    CANCEL_FEE_DRIVER_EN_ROUTE = Decimal("0.00")      # full fare charged via logic below
+    CANCEL_FEE_ONGOING = Decimal("0.00")               # full fare charged via logic below
 
     def __init__(self):
         self.matching_engine = MatchingEngine()
@@ -263,28 +327,29 @@ class RideService:
             latitude=dropoff_lat, longitude=dropoff_lng,
         )
 
-        # 3. Create the Ride (REQUESTED)
+        # 3. Create the Ride (REQUESTED) — USE CORRECT FIELD NAMES
         ride = Ride.objects.create(
             passenger=passenger,
-            pickup=pickup_loc,
-            dropoff=dropoff_loc,
+            pickup_location=pickup_loc,      # NOT 'pickup'
+            dropoff_location=dropoff_loc,    # NOT 'dropoff'
+            mode=mode,                       # Required FK
             status=RideStatus.REQUESTED,
-            fare_amount=preview.fare_breakdown.leg_fare,  # estimated; finalized on complete
+            fare_amount=preview.fare_breakdown.leg_fare,  # NOT 'fare_estimate'
             surge_multiplier=surge_multiplier,
             is_pakyawan=is_pakyawan,
             payment_method_code=payment_method_code,
         )
 
-        # 4. Create the first RideLeg (leg_no=1)
+        # 4. Create the first RideLeg (leg_no=1) — USE CORRECT FIELD NAMES
         RideLeg.objects.create(
             ride=ride,
             leg_no=1,
             mode=mode,
-            pickup=pickup_loc,
-            dropoff=dropoff_loc,
+            origin_location=pickup_loc,       # NOT 'pickup'
+            dest_location=dropoff_loc,        # NOT 'dropoff'
             distance_km=preview.estimated_distance_km,
-            fare_amount=preview.fare_breakdown.leg_fare,
-            surge_multiplier=surge_multiplier,
+            fare=preview.fare_breakdown.leg_fare,  # NOT 'fare_amount'
+            # surge_multiplier is FK to SurgePeriod, not a Decimal field
         )
 
         # 5. Dispatch to MatchingEngine
@@ -345,13 +410,13 @@ class RideService:
 
     def start_ride(self, ride: Ride) -> Ride:
         """
-        Driver starts trip → EN_ROUTE (driver heading to pickup).
+        Driver starts trip → DRIVER_EN_ROUTE (driver heading to pickup).
         """
         if ride.status != RideStatus.MATCHED:
             raise ValueError(f"Cannot start ride: ride is {ride.status}")
         if not ride.driver:
             raise ValueError("No driver assigned")
-        ride.status = RideStatus.EN_ROUTE
+        ride.status = RideStatus.DRIVER_EN_ROUTE  # NOT EN_ROUTE
         ride.save(update_fields=["status"])
         return ride
 
@@ -359,7 +424,7 @@ class RideService:
         """
         Driver arrives at pickup, passenger boards → ONGOING.
         """
-        if ride.status != RideStatus.EN_ROUTE:
+        if ride.status != RideStatus.DRIVER_EN_ROUTE:  # NOT EN_ROUTE
             raise ValueError(f"Cannot arrive at pickup: ride is {ride.status}")
         ride.status = RideStatus.ONGOING
         ride.save(update_fields=["status"])
@@ -383,10 +448,10 @@ class RideService:
             surge_multiplier=ride.surge_multiplier,
         )
 
-        # Update leg with actuals
+        # Update leg with actuals — USE 'fare' not 'fare_amount'
         leg.distance_km = actual_distance_km
-        leg.fare_amount = breakdown.leg_fare
-        leg.save(update_fields=["distance_km", "fare_amount"])
+        leg.fare = breakdown.leg_fare
+        leg.save(update_fields=["distance_km", "fare"])
 
         # Update ride total
         ride.fare_amount = breakdown.leg_fare
@@ -409,7 +474,7 @@ class RideService:
         State-specific rules:
         - REQUESTED: no fee
         - MATCHED: ₱50 fee (passenger) / no fee (driver)
-        - EN_ROUTE: full fare charged (passenger) / full fare refunded (driver)
+        - DRIVER_EN_ROUTE: full fare charged (passenger) / full fare refunded (driver)
         - ONGOING: full fare charged
         - COMPLETED: not allowed
         """
@@ -456,7 +521,7 @@ class RideService:
             message = f"Cancelled after driver matched — ₱{fee} fee."
             driver_penalty = False
 
-        elif status == RideStatus.EN_ROUTE:
+        elif status == RideStatus.DRIVER_EN_ROUTE:  # NOT EN_ROUTE
             fee = fare  # full fare
             message = "Cancelled while driver en route — full fare charged."
             driver_penalty = False
@@ -526,7 +591,7 @@ class RideService:
 
 ---
 
-### 2. Add serializers (~30 min)
+### 3. Add serializers (~30 min)
 
 **In VS Code — Edit `backend/apps/rides/serializers.py`:**
 
@@ -544,11 +609,29 @@ from apps.accounts.models import Passenger, Driver
 from apps.rides.models import RideModeLookup
 
 
+from django.core.validators import MinValueValidator, MaxValueValidator
+
+
 class LocationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Location
-        fields = ["id", "latitude", "longitude", "address", "created_at"]
-        read_only_fields = ["id", "created_at"]
+        fields = ["id", "street", "barangay", "city", "province", "landmark",
+                  "latitude", "longitude"]
+        read_only_fields = ["id"]
+        extra_kwargs = {
+            "latitude": {
+                "validators": [
+                    MinValueValidator(-90),
+                    MaxValueValidator(90),
+                ]
+            },
+            "longitude": {
+                "validators": [
+                    MinValueValidator(-180),
+                    MaxValueValidator(180),
+                ]
+            },
+        }
 
 
 class RideModeSerializer(serializers.ModelSerializer):
@@ -583,12 +666,13 @@ class RidePreviewSerializer(serializers.Serializer):
 
 class RideLegSerializer(serializers.ModelSerializer):
     mode = RideModeSerializer(read_only=True)
+    origin = LocationSerializer(source="origin_location", read_only=True)
+    destination = LocationSerializer(source="dest_location", read_only=True)
 
     class Meta:
         model = RideLeg
-        fields = ["id", "leg_no", "mode", "pickup", "dropoff",
-                  "distance_km", "fare_amount", "surge_multiplier",
-                  "started_at", "completed_at"]
+        fields = ["id", "leg_no", "mode", "origin", "destination",
+                  "distance_km", "fare", "surge", "status"]
         read_only_fields = fields
 
 
@@ -605,8 +689,7 @@ class RideSerializer(serializers.ModelSerializer):
                   "pickup", "dropoff", "status", "fare_amount",
                   "surge_multiplier", "is_pakyawan", "payment_method_code",
                   "match_id", "cancellation_reason", "cancellation_fee",
-                  "requested_at", "matched_at", "started_at", "completed_at",
-                  "cancelled_at", "legs"]
+                  "request_time", "matched_at", "ended_at", "legs"]
         read_only_fields = fields
 
 
@@ -644,11 +727,16 @@ class MatchStateSerializer(serializers.Serializer):
         ("NO_DRIVERS", "No drivers"),
     ])
     message = serializers.CharField(allow_blank=True)
+
+
+class CompleteRideSerializer(serializers.Serializer):
+    """Input for POST /api/rides/{id}/complete/."""
+    actual_distance_km = serializers.DecimalField(max_digits=8, decimal_places=2)
 ```
 
 ---
 
-### 3. Add views (~30 min)
+### 4. Add views (~30 min)
 
 **In VS Code — Edit `backend/apps/rides/views.py`:**
 
@@ -659,17 +747,16 @@ class MatchStateSerializer(serializers.Serializer):
 **Append to `backend/apps/rides/views.py`:**
 
 ```python
+from decimal import Decimal
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from drf_spectacular.utils import extend_schema, OpenApiParameter
-from django.utils import timezone
-from uuid import UUID
 
 from apps.rides.models import Ride, RideModeLookup, RideStatus
 from apps.rides.serializers import (
     RideSerializer, RideRequestSerializer, RidePreviewSerializer,
-    CancelRideSerializer, MatchStateSerializer,
+    CancelRideSerializer, MatchStateSerializer, CompleteRideSerializer,
 )
 from apps.rides.services import RideService, CancelActor, CancelReason
 from apps.accounts.permissions import IsPassenger, IsDriver
@@ -692,7 +779,7 @@ class RideViewSet(viewsets.ModelViewSet):
 
     queryset = Ride.objects.select_related(
         "passenger__user", "driver__user", "driver__vehicle",
-        "pickup", "dropoff", "legs__mode"
+        "pickup_location", "dropoff_location", "legs__mode"
     ).prefetch_related("legs")
 
     def get_serializer_class(self):
@@ -704,6 +791,8 @@ class RideViewSet(viewsets.ModelViewSet):
             return CancelRideSerializer
         if self.action == "match_state":
             return MatchStateSerializer
+        if self.action == "complete":
+            return CompleteRideSerializer
         return RideSerializer
 
     def get_permissions(self):
@@ -855,7 +944,7 @@ class RideViewSet(viewsets.ModelViewSet):
             )
 
         service = RideService()
-        match_result = service.handle_driver_response(
+        service.handle_driver_response(
             ride.match_id, driver, accepted=True
         )
 
@@ -870,7 +959,7 @@ class RideViewSet(viewsets.ModelViewSet):
         driver = Driver.objects.get(user=request.user)
 
         service = RideService()
-        match_result = service.handle_driver_response(
+        service.handle_driver_response(
             ride.match_id, driver, accepted=False
         )
 
@@ -880,7 +969,7 @@ class RideViewSet(viewsets.ModelViewSet):
     @extend_schema(responses={200: RideSerializer})
     @action(detail=True, methods=["post"], url_path="start")
     def start(self, request, pk=None):
-        """Driver starts trip → EN_ROUTE."""
+        """Driver starts trip → DRIVER_EN_ROUTE."""
         ride = self.get_object()
         if ride.driver.user != request.user:
             return Response(
@@ -908,9 +997,7 @@ class RideViewSet(viewsets.ModelViewSet):
         return Response(RideSerializer(ride).data)
 
     @extend_schema(
-        request=serializers.Serializer(
-            actual_distance_km=serializers.DecimalField(max_digits=8, decimal_places=2)
-        ),
+        request=CompleteRideSerializer,
         responses={200: RideSerializer},
     )
     @action(detail=True, methods=["post"], url_path="complete")
@@ -932,7 +1019,7 @@ class RideViewSet(viewsets.ModelViewSet):
 
 ---
 
-### 4. Wire URLs (~5 min)
+### 5. Wire URLs (~5 min)
 
 **In VS Code — Edit `backend/apps/rides/urls.py`:**
 
@@ -962,7 +1049,24 @@ urlpatterns = [
 
 ---
 
-### 5. Unit tests (~45 min)
+### 6. Add admin updates (~5 min)
+
+**In VS Code — Edit `backend/apps/rides/admin.py`:**
+
+1. Open `backend/apps/rides/admin.py`
+2. Update `RideAdmin.list_display` to use `fare_amount` instead of `fare_estimate`:
+
+```python
+@admin.register(Ride)
+class RideAdmin(admin.ModelAdmin):
+    list_display = ["short_id", "passenger", "driver", "mode", "status",
+                    "is_trip_chain", "leg_count", "fare_amount", "request_time"]
+    # ... rest unchanged
+```
+
+---
+
+### 7. Unit tests (~45 min)
 
 **In VS Code:**
 
@@ -978,17 +1082,15 @@ Create `backend/tests/test_ride_service.py` — 18 tests:
 """RideService unit tests — lifecycle, matching, cancellation."""
 
 from decimal import Decimal
-from uuid import uuid4
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 
 from apps.accounts.models import User, Passenger, Driver, Vehicle
-from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location
+from apps.rides.models import RideModeLookup, RideStatus
 from apps.rides.services import (
     RideService,
     RidePreview,
-    CancelResult,
     CancelActor,
     CancelReason,
 )
@@ -1103,7 +1205,7 @@ def test_preview_fare_with_surge(service, tricycle_mode):
     assert preview.fare_breakdown.surge_amount > Decimal("0")
 
 
-# ── Request ride ───────────────────────────────────────────────────
+# ── Request ride ────────────────────────────────────────────────────
 
 def test_request_ride_creates_ride_and_leg(service, passenger, tricycle_mode):
     ride = service.request_ride(
@@ -1142,7 +1244,7 @@ def test_request_ride_pakyawan_creates_leg_with_flag(service, passenger, tricycl
     assert ride.legs.first().mode == tricycle_mode
 
 
-# ── Matching integration ───────────────────────────────────────────
+# ── Matching integration ────────────────────────────────────────────
 
 def test_handle_driver_response_accept(service, passenger, driver, tricycle_mode):
     ride = service.request_ride(
@@ -1195,7 +1297,7 @@ def test_handle_driver_response_decline(service, passenger, driver, tricycle_mod
         assert ride.status == RideStatus.REQUESTED  # still waiting
 
 
-# ── Ride progression ───────────────────────────────────────────────
+# ── Ride progression ────────────────────────────────────────────────
 
 def test_accept_match(service, passenger, driver, tricycle_mode):
     ride = service.request_ride(
@@ -1226,7 +1328,7 @@ def test_start_ride(service, passenger, driver, tricycle_mode):
 
     ride = service.start_ride(ride)
 
-    assert ride.status == RideStatus.EN_ROUTE
+    assert ride.status == RideStatus.DRIVER_EN_ROUTE  # NOT EN_ROUTE
 
 
 def test_arrive_at_pickup(service, passenger, driver, tricycle_mode):
@@ -1266,11 +1368,11 @@ def test_complete_ride_recomputes_fare(service, passenger, driver, tricycle_mode
     assert ride.status == RideStatus.COMPLETED
     leg = ride.legs.first()
     assert leg.distance_km == actual_km
-    # Fare should be recomputed with actual distance
-    assert leg.fare_amount > Decimal("0")
+    # Fare should be recomputed with actual distance — USE 'fare' not 'fare_amount'
+    assert leg.fare > Decimal("0")
 
 
-# ── Cancellation ───────────────────────────────────────────────────
+# ── Cancellation ────────────────────────────────────────────────────
 
 def test_cancel_requested_by_passenger_no_fee(service, passenger, tricycle_mode):
     ride = service.request_ride(
@@ -1417,7 +1519,53 @@ def test_cancel_by_system_no_fee(service, passenger, tricycle_mode):
 
 ---
 
-### 6. Run them (~10 min)
+### 8. Fix conftest.py fixture (~5 min)
+
+**In VS Code — Edit `backend/tests/conftest.py`:**
+
+1. Open `backend/tests/conftest.py`
+2. Locate the `ride` fixture (around line 124)
+3. Change `fare_estimate` to `fare_amount`:
+
+```python
+@pytest.fixture
+def ride(passenger, tricycle, locations):
+    """A two-leg trip chain: tricycle to the market, jeepney onward."""
+    home, market, office = locations
+    r = Ride.objects.create(
+        passenger=passenger, mode=tricycle, pickup_location=home,
+        dropoff_location=office, is_trip_chain=True,
+        status=RideStatus.ONGOING, fare_amount=Decimal("60.00"),  # NOT fare_estimate
+    )
+    # ... rest unchanged
+```
+
+---
+
+### 9. Add IsPassenger permission (~5 min)
+
+**In VS Code — Edit `backend/apps/accounts/permissions.py`:**
+
+1. Open `backend/apps/accounts/permissions.py`
+2. Add `IsPassenger` class after `IsDriver`:
+
+```python
+class IsPassenger(BasePermission):
+    """Allows access only to authenticated users holding a PASSENGER role."""
+
+    message = "Only passengers may do this."
+
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.is_passenger
+        )
+```
+
+---
+
+### 10. Run tests and lint (~10 min)
 
 **In your terminal (already in `backend` with venv active):**
 
@@ -1439,7 +1587,7 @@ pytest -q
 
 ---
 
-### 7. Quick manual check (~5 min)
+### 11. Quick manual check (~5 min)
 
 **In your terminal (already in `backend` with venv active):**
 
@@ -1506,9 +1654,9 @@ Type `exit()` to leave the shell.
 - [ ] `pytest -q` → **201 passed** (183 + 18)
 - [ ] `RideService.preview_fare()` returns `RidePreview` with `FareBreakdown`
 - [ ] `request_ride()` creates Ride (REQUESTED) + RideLeg (leg_no=1) + match_id
-- [ ] State machine: REQUESTED → MATCHED → EN_ROUTE → ONGOING → COMPLETED
+- [ ] State machine: REQUESTED → MATCHED → DRIVER_EN_ROUTE → ONGOING → COMPLETED
 - [ ] `cancel_ride()` returns `CancelResult` with fee/refund/penalty per policy table
-- [ ] Passenger cancel: REQUESTED=₱0, MATCHED=₱50, EN_ROUTE/ONGOING=full fare
+- [ ] Passenger cancel: REQUESTED=₱0, MATCHED=₱50, DRIVER_EN_ROUTE/ONGOING=full fare
 - [ ] Driver cancel: no fee, full refund, driver penalty flag set
 - [ ] System cancel: no fee, no penalty
 - [ ] Complete ride recomputes fare with actual distance
@@ -1522,7 +1670,7 @@ Type `exit()` to leave the shell.
 In `steps/PROGRESS.md`:
 
 ```markdown
-· Step 3.05 — RideService: preview_fare, request_ride (dispatch to MatchingEngine), state machine REQUESTED→MATCHED→EN_ROUTE→ONGOING→COMPLETED, cancel_ride with CancelResult (fee/refund/penalty per policy); 18 tests — 201 passed, 0 failures.
+· Step 3.05 — RideService: preview_fare, request_ride (dispatch to MatchingEngine), state machine REQUESTED→MATCHED→DRIVER_EN_ROUTE→ONGOING→COMPLETED, cancel_ride with CancelResult (fee/refund/penalty per policy); 18 tests — 201 passed, 0 failures.
 ```
 
 Commit:
@@ -1544,13 +1692,16 @@ git push
 | `NameError: MatchingEngine` | Import missing | Add `from apps.rides.services import MatchingEngine` at top |
 | `Ride.DoesNotExist` in `accept_match` | `match_id` not stored on ride | Ensure `request_ride()` saves `ride.match_id` |
 | `handle_driver_response` doesn't update ride status | Mock not matching signature | Patch `service.matching_engine.handle_response` with correct args |
-| `cancel_ride` fee wrong | State not checked correctly | Verify `ride.status` matches `RideStatus` enum values |
+| `cancel_ride` fee wrong | State not checked correctly | Verify `ride.status` matches `RideStatus` enum values (use `DRIVER_EN_ROUTE`) |
 | `driver.cancellation_penalty_flag` not saved | Field missing on Driver model | Add `cancellation_penalty_flag = models.BooleanField(default=False)` to Driver |
 | `preview` endpoint 400 | Query params not validated | Use `RideRequestSerializer` logic for query param validation |
 | `match-state` returns 404 immediately | `match_id` is None or cache TTL expired | Ensure `request_ride()` calls `MatchingEngine.find_drivers()` and saves `match_id` |
 | Driver actions 403 | Permission class too strict | Check `IsDriver` permission and `driver.user == request.user` |
-| `actual_distance_km` not accepted in complete | Serializer missing field | Add `actual_distance_km` to `CompleteRideSerializer` or use generic serializer |
+| `actual_distance_km` not accepted in complete | Serializer missing field | Add `CompleteRideSerializer` with `actual_distance_km` field |
 | Tests fail on `Vehicle.objects.create()` | `tricycle_mode` not saved to DB | Fixture must use `RideModeLookup.objects.create(...)` with `db` |
+| `Ride.objects.create()` fails | Wrong field names (`pickup` vs `pickup_location`) | Use correct model field names: `pickup_location`, `dropoff_location`, `fare_amount`, `origin_location`, `dest_location`, `fare` |
+| `RideStatus.EN_ROUTE` AttributeError | Wrong enum value | Use `RideStatus.DRIVER_EN_ROUTE` |
+| `LocationSerializer` has `address` field but model doesn't | Pre-existing issue | Use composite fields (`street`, `barangay`, `city`, `province`) or add `address` property |
 
 ---
 

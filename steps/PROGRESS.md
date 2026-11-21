@@ -19,10 +19,9 @@ suite to **139 passing**. Next: Step 3.02, serializers, viewsets and Swagger.
 
 > ### Where I am right now
 >
-> **Next action:** **Phase 3, Step 3.02** — serializers, viewsets and the
-> Swagger UI at `/api/docs/`
-> ([phase-3-backend-api/00-overview.md](phase-3-backend-api/00-overview.md)).
-> Step 3.01 is done: 139 tests passing, the auth flow proven over live HTTP.
+> **Next action:** **Phase 3, Step 3.06** — Isang Biyahe trip chain
+> ([phase-3-backend-api/06-isang-biyahe-trip-chain.md](phase-3-backend-api/06-isang-biyahe-trip-chain.md)).
+> Step 3.05 is done: 201 tests passing, ride lifecycle complete with matching integration and cancellation policy returning `CancelResult`.
 > The working tree is clean apart from this log update.
 >
 > **Pushed 19 Nov** — the Step 2.03 pair kept the design commit an ancestor of the code
@@ -440,7 +439,7 @@ Full step breakdown: [phase-3-backend-api/00-overview.md](phase-3-backend-api/00
 | ✅ | [02 — Serializers, viewsets, OpenAPI schema](phase-3-backend-api/02-serializers-viewsets-and-swagger.md) | 16 | `[x]` 14 API tests; core entities CRUD + driver assets; `/api/docs/` renders |
 | ✅ | [03 — `FareCalculator` + unit tests](phase-3-backend-api/03-fare-calculator.md) | 17 | `[x]` 14 pure-Python tests; base+distance+booking+surge+Pakyawan+precision |
 | ✅ | [04 — `MatchingEngine`, accept/decline, timeout](phase-3-backend-api/04-matching-engine.md) | 18 | `[x]` 16 tests; geospatial search, accept/decline, D-43 timeout, polling |
-| ⬜ | 05 — Ride lifecycle + cancellation policy | 19 | `[ ]` |
+| ✅ | [05 — Ride lifecycle + cancellation policy](phase-3-backend-api/05-ride-lifecycle-and-cancellation.md) | 19 | `[x]` 18 tests; preview_fare, request_ride with matching, state machine, cancel_ride with CancelResult (fee/refund/penalty) |
 | ⬜ | 06 — Isang Biyahe trip chain | 20 | `[ ]` |
 | ⬜ | 07 — Pakyawan grouping + fare split | 20 | `[ ]` |
 | ⬜ | 08 — Channels tracking + `simulate_driver` | 21 | `[ ]` |
@@ -540,7 +539,7 @@ gap that raises questions.
 | 19 | Tue 24 Nov | **Step 3.04 — MatchingEngine.** Executed `steps/phase-3-backend-api/04-matching-engine.md`: `apps/rides/services.py` → driver location cache (`cache_driver_location`, `get_driver_location`, `DRIVER_LOC_TTL=60s`), `get_online_drivers_with_location()` helper in `models.py`. `MatchingEngine` class with `find_drivers()` (geospatial Haversine via `geopy`, filters online/verified drivers with correct mode & fresh location), `handle_response()` (first accept wins, all-decline → NO_DRIVERS), `check_timeout()` (D-43: clean timeout when cache TTL expires), `get_match_state()` (for polling). **16 unit tests** (`tests/test_matching_engine.py`) — location cache, find_drivers filters (offline, faraway, no vehicle, radius, max 5 candidates), handle_response (accept first wins, decline-then-accept, all decline, duplicate ignored, expired match), timeout path, polling state, full flow. **Suite now 183 passed.** Defects caught and folded back: `Driver`/`Vehicle` in `accounts.models` not `rides.models`; Driver PK is `user_id` via OneToOneField; Vehicle related_name is `vehicle` (singular); `tricycle_mode` fixture must save to DB; `driver.id` → `driver.user_id` in services & tests; E402 imports moved to top; `Optional[Driver]` for forward ref. | ✅ | (new commit) | — |
 | 17 | Sun 22 Nov | | | | |
 | 18 | Mon 23 Nov | | | | |
-| 19 | Tue 24 Nov | | | | |
+| 19 | Tue 24 Nov | **Step 3.05 — Ride lifecycle + cancellation.** Executed `steps/phase-3-backend-api/05-ride-lifecycle-and-cancellation.md`: added `Ride` model fields (`fare_amount`, `is_pakyawan`, `payment_method_code`, `surge_multiplier`, `cancellation_reason`, `cancellation_fee`, `match_id`) and `Driver.cancellation_penalty_flag` via migrations. `apps/rides/services.py` → `RideService` with `preview_fare()`, `request_ride()` (dispatches to `MatchingEngine`), state machine `REQUESTED→MATCHED→DRIVER_EN_ROUTE→ONGOING→COMPLETED`, `cancel_ride()` returning `CancelResult` with fee/refund/penalty per policy table. `serializers.py` → `RideRequestSerializer`, `RideSerializer`, `RidePreviewSerializer`, `CancelRideSerializer`, `MatchStateSerializer`, `CompleteRideSerializer`. `views.py` → `RideViewSet` with `/preview/`, `/cancel/`, `/match-state/`, driver actions (`/accept/`, `/decline/`, `/start/`, `/arrive/`, `/complete/`). **18 unit tests** (`tests/test_ride_service.py`) — preview (pakyawan, surge), request (creates ride+leg+match_id), matching (accept/decline), progression (start/arrive/complete recomputes fare), cancellation (all states × passenger/driver/system), idempotent already-cancelled. Fixed during execution: circular import in services, duplicate serializers, missing `IsPassenger` permission, `CompleteRideSerializer`, enum value `DRIVER_EN_ROUTE` (not `EN_ROUTE`), `RideLeg` field names (`origin_location`/`dest_location`/`fare` vs `pickup`/`dropoff`/`fare_amount`), `conftest.py` fixture `fare_amount`. **Suite now 201 passed at 88% coverage.** | ✅ | `ffc274e` | — |
 | 20 | Wed 25 Nov | | | | |
 | 21 | Thu 26 Nov | | | | |
 | 22 | Fri 27 Nov | | | | |
