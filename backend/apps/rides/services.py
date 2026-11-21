@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from enum import Enum
 from typing import Optional
 from geopy.distance import geodesic
+from django.db import models
 
 from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location
 from apps.accounts.models import Driver, Passenger
@@ -683,6 +684,210 @@ class RideService:
         ride.status = RideStatus.COMPLETED
         ride.save(update_fields=["fare_amount", "status"])
 
+        return ride
+
+    # ── Trip chain (Isang Biyahe) ──────────────────────────────────
+
+    def request_ride_chain(
+        self,
+        passenger: Passenger,
+        legs_data: list[dict],
+        payment_method_code: str = "CASH",
+    ) -> Ride:
+        """
+        Create a multi-leg ride (trip chain) in one transaction.
+
+        Args:
+            legs_data: List of dicts with keys:
+                leg_no, mode_code, origin_lat, origin_lng, dest_lat, dest_lng,
+                surge_multiplier (optional), is_pakyawan (optional)
+        """
+        if not legs_data:
+            raise ValueError("At least one leg is required.")
+
+        # Sort by leg_no to ensure order
+        legs_data = sorted(legs_data, key=lambda x: x["leg_no"])
+
+        # Validate leg_no is sequential from 1
+        expected_nos = list(range(1, len(legs_data) + 1))
+        actual_nos = [leg["leg_no"] for leg in legs_data]
+        if actual_nos != expected_nos:
+            raise ValueError(f"leg_no must be sequential: expected {expected_nos}, got {actual_nos}")
+
+        # Load all modes upfront
+        mode_codes = [leg["mode_code"] for leg in legs_data]
+        unique_mode_codes = set(mode_codes)
+        modes = {
+            m.mode_code: m
+            for m in RideModeLookup.objects.filter(mode_code__in=unique_mode_codes)
+        }
+        if len(modes) != len(unique_mode_codes):
+            missing = unique_mode_codes - set(modes.keys())
+            raise ValueError(f"Invalid mode_code(s): {missing}")
+
+        # Create the parent Ride first (REQUESTED)
+        first_leg = legs_data[0]
+        last_leg = legs_data[-1]
+
+        # Create origin/dest for first/last leg (denormalized on Ride)
+        pickup_loc = Location.objects.create(
+            latitude=Decimal(str(first_leg["origin_lat"])),
+            longitude=Decimal(str(first_leg["origin_lng"])),
+        )
+        dropoff_loc = Location.objects.create(
+            latitude=Decimal(str(last_leg["dest_lat"])),
+            longitude=Decimal(str(last_leg["dest_lng"])),
+        )
+
+        # Compute total fare across all legs
+        total_fare = Decimal("0.00")
+        leg_objects = []  # (leg_data, mode, origin_loc, dest_loc, fare)
+
+        for leg_data in legs_data:
+            mode = modes[leg_data["mode_code"]]
+            surge = Decimal(str(leg_data.get("surge_multiplier", "1.00")))
+            is_pakyawan = leg_data.get("is_pakyawan", False)
+
+            # Create intermediate locations
+            origin_loc = Location.objects.create(
+                latitude=Decimal(str(leg_data["origin_lat"])),
+                longitude=Decimal(str(leg_data["origin_lng"])),
+            )
+            dest_loc = Location.objects.create(
+                latitude=Decimal(str(leg_data["dest_lat"])),
+                longitude=Decimal(str(leg_data["dest_lng"])),
+            )
+
+            # Distance: Haversine straight-line * 1.3 factor (same as preview)
+            from geopy.distance import geodesic
+            straight_km = Decimal(str(geodesic(
+                (float(leg_data["origin_lat"]), float(leg_data["origin_lng"])),
+                (float(leg_data["dest_lat"]), float(leg_data["dest_lng"]))
+            ).km))
+            distance_km = (straight_km * Decimal("1.3")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            # Compute fare for this leg
+            calc = FareCalculator(mode)
+            breakdown = calc.compute(
+                distance_km=distance_km,
+                is_pakyawan=is_pakyawan,
+                surge_multiplier=surge,
+            )
+
+            leg_objects.append((leg_data, mode, origin_loc, dest_loc, distance_km, breakdown.leg_fare, surge, is_pakyawan))
+            total_fare += breakdown.leg_fare
+
+        # Create Ride
+        ride = Ride.objects.create(
+            passenger=passenger,
+            pickup_location=pickup_loc,
+            dropoff_location=dropoff_loc,
+            mode=modes[first_leg["mode_code"]],  # denormalized: first leg's mode
+            status=RideStatus.REQUESTED,
+            fare_amount=total_fare,
+            is_trip_chain=len(legs_data) > 1,
+            leg_count=len(legs_data),
+            payment_method_code=payment_method_code,
+        )
+
+        # Create all RideLeg rows
+        for leg_data, mode, origin_loc, dest_loc, distance_km, fare, surge, is_pakyawan in leg_objects:
+            RideLeg.objects.create(
+                ride=ride,
+                leg_no=leg_data["leg_no"],
+                mode=mode,
+                origin_location=origin_loc,
+                dest_location=dest_loc,
+                distance_km=distance_km,
+                fare=fare,
+                surge_multiplier=surge,
+                is_pakyawan=is_pakyawan,
+                status=RideStatus.REQUESTED,
+            )
+
+        # Dispatch matching for FIRST leg only
+        first_leg_data = leg_objects[0][0]
+        match_result = self.matching_engine.find_drivers(
+            pickup_lat=Decimal(str(first_leg_data["origin_lat"])),
+            pickup_lng=Decimal(str(first_leg_data["origin_lng"])),
+            mode=modes[first_leg_data["mode_code"]],
+        )
+        ride.match_id = match_result.match_id
+        ride.save(update_fields=["match_id"])
+
+        return ride
+
+    def add_leg(self, ride: Ride, leg_data: dict) -> RideLeg:
+        """
+        Add a leg to an existing ride (only allowed while ride is REQUESTED).
+        Updates leg_count, is_trip_chain, fare_amount.
+        """
+        if ride.status != RideStatus.REQUESTED:
+            raise ValueError("Can only add legs while ride is REQUESTED.")
+
+        # Next leg_no
+        next_leg_no = (ride.legs.aggregate(max_no=models.Max("leg_no"))["max_no"] or 0) + 1
+        if leg_data.get("leg_no") != next_leg_no:
+            raise ValueError(f"leg_no must be {next_leg_no} (next in sequence).")
+
+        mode = RideModeLookup.objects.get(mode_code=leg_data["mode_code"])
+
+        origin_loc = Location.objects.create(
+            latitude=Decimal(str(leg_data["origin_lat"])),
+            longitude=Decimal(str(leg_data["origin_lng"])),
+        )
+        dest_loc = Location.objects.create(
+            latitude=Decimal(str(leg_data["dest_lat"])),
+            longitude=Decimal(str(leg_data["dest_lng"])),
+        )
+
+        from geopy.distance import geodesic
+        straight_km = Decimal(str(geodesic(
+            (float(leg_data["origin_lat"]), float(leg_data["origin_lng"])),
+            (float(leg_data["dest_lat"]), float(leg_data["dest_lng"]))
+        ).km))
+        distance_km = (straight_km * Decimal("1.3")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        calc = FareCalculator(mode)
+        breakdown = calc.compute(
+            distance_km=distance_km,
+            is_pakyawan=leg_data.get("is_pakyawan", False),
+            surge_multiplier=Decimal(str(leg_data.get("surge_multiplier", "1.00"))),
+        )
+
+        leg = RideLeg.objects.create(
+            ride=ride,
+            leg_no=next_leg_no,
+            mode=mode,
+            origin_location=origin_loc,
+            dest_location=dest_loc,
+            distance_km=distance_km,
+            fare=breakdown.leg_fare,
+            surge_multiplier=Decimal(str(leg_data.get("surge_multiplier", "1.00"))),
+            is_pakyawan=leg_data.get("is_pakyawan", False),
+            status=RideStatus.REQUESTED,
+        )
+
+        # Update ride totals
+        ride.fare_amount = ride.get_total_fare()
+        ride.recompute_chain_flags()
+        ride.save(update_fields=["fare_amount", "leg_count", "is_trip_chain"])
+
+        # If this was the only leg and now there are 2+, update dropoff_location
+        if ride.leg_count == 2:
+            ride.dropoff_location = dest_loc
+            ride.save(update_fields=["dropoff_location"])
+
+        return leg
+
+    def recompute_totals(self, ride: Ride) -> Ride:
+        """
+        Recompute fare_amount, leg_count, is_trip_chain from legs.
+        Call after any leg is added/removed/repriced.
+        """
+        ride.fare_amount = ride.get_total_fare()
+        ride.recompute_chain_flags(save=False)
+        ride.save(update_fields=["fare_amount", "leg_count", "is_trip_chain"])
         return ride
 
     # ── Cancellation ──────────────────────────────────────────────

@@ -19,6 +19,7 @@ from apps.rides.serializers import (
 from apps.rides.services import RideService, CancelActor, CancelReason
 from apps.accounts.permissions import IsPassenger, IsDriver
 
+from apps.rides.serializers import RideChainRequestSerializer
 
 
 
@@ -82,12 +83,16 @@ class RideViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         if self.action == "create":
             return RideRequestSerializer
+        if self.action == "chain":
+            return RideChainRequestSerializer
         if self.action == "preview":
             return RidePreviewSerializer
         if self.action == "cancel":
             return CancelRideSerializer
         if self.action == "match_state":
             return MatchStateSerializer
+        if self.action == "complete":
+            return CompleteRideSerializer
         return RideSerializer
 
     def get_permissions(self):
@@ -310,3 +315,24 @@ class RideViewSet(viewsets.ModelViewSet):
         service = RideService()
         ride = service.complete_ride(ride, actual_distance)
         return Response(RideSerializer(ride).data)
+
+    @extend_schema(
+        request=RideChainRequestSerializer,
+        responses={201: RideSerializer},
+    )
+    @action(detail=False, methods=["post"], url_path="chain")
+    def chain(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        passenger = Passenger.objects.get(user=request.user)
+
+        service = RideService()
+        ride = service.request_ride_chain(
+            passenger=passenger,
+            legs_data=data["legs"],
+            payment_method_code=data.get("payment_method_code", "CASH"),
+        )
+
+        return Response(RideSerializer(ride).data, status=status.HTTP_201_CREATED)

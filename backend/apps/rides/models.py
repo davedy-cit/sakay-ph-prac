@@ -210,8 +210,13 @@ class Ride(models.Model):
         stored total would be a second source of truth that drifts the first
         time a leg is re-priced.
         """
-        total = self.legs.aggregate(total=models.Sum("fare"))["total"]
+        # Use a fresh queryset to avoid any prefetch cache issues
+        total = RideLeg.objects.filter(ride=self).aggregate(total=models.Sum("fare"))["total"]
         return total
+
+    def get_total_fare(self) -> Decimal:
+        """Return the sum of all leg fares (alias for final_fare property)."""
+        return self.final_fare
 
     def recompute_leg_count(self, save: bool = True) -> int:
         """Refresh the denormalized ``leg_count`` from the actual legs."""
@@ -297,6 +302,15 @@ class RideLeg(models.Model):
         max_digits=6, decimal_places=2, null=True, blank=True
     )
     eta_minutes = models.SmallIntegerField(null=True, blank=True)
+
+    # Per-leg surge multiplier (e.g. Bagyo Mode window applied at booking time)
+    surge_multiplier = models.DecimalField(
+        max_digits=4, decimal_places=2, default=Decimal("1.00")
+    )
+
+    # Per-leg Pakyawan flag - a chain leg can be shared even if another is not
+    is_pakyawan = models.BooleanField(default=False)
+
 
     """ Bagyo Mode: records the multiplier actually applied to this leg, so a
     # fare can be explained after the surge window has closed.

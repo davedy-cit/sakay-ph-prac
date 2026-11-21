@@ -4,6 +4,7 @@
 because their rows are reference data owned by seed_lookups and the admin.
 """
 
+from decimal import Decimal
 from rest_framework import serializers
 from django.core.validators import MinValueValidator, MaxValueValidator
 
@@ -140,3 +141,34 @@ class MatchStateSerializer(serializers.Serializer):
 class CompleteRideSerializer(serializers.Serializer):
     """Input for POST /api/rides/{id}/complete/."""
     actual_distance_km = serializers.DecimalField(max_digits=8, decimal_places=2)
+
+
+class RideLegCreateSerializer(serializers.Serializer):
+    """One leg in a trip chain request."""
+    leg_no = serializers.IntegerField(min_value=1)
+    mode_code = serializers.CharField(max_length=20)
+    origin_lat = serializers.DecimalField(max_digits=9, decimal_places=6)
+    origin_lng = serializers.DecimalField(max_digits=9, decimal_places=6)
+    dest_lat = serializers.DecimalField(max_digits=9, decimal_places=6)
+    dest_lng = serializers.DecimalField(max_digits=9, decimal_places=6)
+    surge_multiplier = serializers.DecimalField(max_digits=4, decimal_places=2, default=Decimal("1.00"))
+    is_pakyawan = serializers.BooleanField(default=False)
+
+
+class RideChainRequestSerializer(serializers.Serializer):
+    """Input for POST /api/rides/chain/ — request a multi-leg ride."""
+    legs = RideLegCreateSerializer(many=True)
+    payment_method_code = serializers.CharField(max_length=20, default="CASH")
+
+    def validate_legs(self, value):
+        if not value:
+            raise serializers.ValidationError("At least one leg is required.")
+        # Check sequential leg_no starting at 1
+        leg_nos = sorted([leg["leg_no"] for leg in value])
+        if leg_nos != list(range(1, len(value) + 1)):
+            raise serializers.ValidationError("leg_no must be sequential starting from 1 (1, 2, 3...).")
+        # Check each leg has a valid mode
+        for leg in value:
+            if not RideModeLookup.objects.filter(mode_code=leg["mode_code"]).exists():
+                raise serializers.ValidationError(f"Invalid mode_code: {leg['mode_code']}")
+        return value
