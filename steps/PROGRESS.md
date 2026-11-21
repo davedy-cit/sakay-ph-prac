@@ -19,10 +19,9 @@ suite to **139 passing**. Next: Step 3.02, serializers, viewsets and Swagger.
 
 > ### Where I am right now
 >
-> **Next action:** **Phase 3, Step 3.06** — Isang Biyahe trip chain
-> ([phase-3-backend-api/06-isang-biyahe-trip-chain.md](phase-3-backend-api/06-isang-biyahe-trip-chain.md)).
-> Step 3.05 is done and committed: 201 tests passing, ride lifecycle complete with matching integration and cancellation policy returning `CancelResult`.
-> Step 3.06 artefact is written and ready to execute.
+> **Next action:** **Phase 3, Step 3.07** — Pakyawan grouping
+> ([phase-3-backend-api/07-pakyawan-grouping.md](phase-3-backend-api/07-pakyawan-grouping.md)).
+> Step 3.06 is done and committed: 214 tests passing, trip chain complete with per-leg fare/surge/pakyawan, chain totals denormalized on Ride, first-leg matching.
 > The working tree is clean apart from this log update.
 >
 > **Pushed 19 Nov** — the Step 2.03 pair kept the design commit an ancestor of the code
@@ -441,7 +440,7 @@ Full step breakdown: [phase-3-backend-api/00-overview.md](phase-3-backend-api/00
 | ✅ | [03 — `FareCalculator` + unit tests](phase-3-backend-api/03-fare-calculator.md) | 17 | `[x]` 14 pure-Python tests; base+distance+booking+surge+Pakyawan+precision |
 | ✅ | [04 — `MatchingEngine`, accept/decline, timeout](phase-3-backend-api/04-matching-engine.md) | 18 | `[x]` 16 tests; geospatial search, accept/decline, D-43 timeout, polling |
 | ✅ | [05 — Ride lifecycle + cancellation policy](phase-3-backend-api/05-ride-lifecycle-and-cancellation.md) | 19 | `[x]` 18 tests; preview_fare, request_ride with matching, state machine, cancel_ride with CancelResult (fee/refund/penalty) |
-| ⬜ | [06 — Isang Biyahe trip chain](phase-3-backend-api/06-isang-biyahe-trip-chain.md) | 20 | `[ ]` artefact written, awaiting execution |
+| ✅ | [06 — Isang Biyahe trip chain](phase-3-backend-api/06-isang-biyahe-trip-chain.md) | 20 | `[x]` 13 tests; request_ride_chain, add_leg, recompute_totals, per-leg fare/surge/pakyawan, chain totals denormalized on Ride, first-leg matching; 214 total tests passing |
 | ⬜ | 07 — Pakyawan grouping + fare split | 20 | `[ ]` |
 | ⬜ | 08 — Channels tracking + `simulate_driver` | 21 | `[ ]` |
 | ⬜ | 09 — SOS Bantay | 21 | `[ ]` |
@@ -541,7 +540,8 @@ gap that raises questions.
 | 17 | Sun 22 Nov | | | | |
 | 18 | Mon 23 Nov | | | | |
 | 19 | Tue 24 Nov | **Step 3.05 — Ride lifecycle + cancellation.** Executed `steps/phase-3-backend-api/05-ride-lifecycle-and-cancellation.md`: added `Ride` model fields (`fare_amount`, `is_pakyawan`, `payment_method_code`, `surge_multiplier`, `cancellation_reason`, `cancellation_fee`, `match_id`) and `Driver.cancellation_penalty_flag` via migrations. `apps/rides/services.py` → `RideService` with `preview_fare()`, `request_ride()` (dispatches to `MatchingEngine`), state machine `REQUESTED→MATCHED→DRIVER_EN_ROUTE→ONGOING→COMPLETED`, `cancel_ride()` returning `CancelResult` with fee/refund/penalty per policy table. `serializers.py` → `RideRequestSerializer`, `RideSerializer`, `RidePreviewSerializer`, `CancelRideSerializer`, `MatchStateSerializer`, `CompleteRideSerializer`. `views.py` → `RideViewSet` with `/preview/`, `/cancel/`, `/match-state/`, driver actions (`/accept/`, `/decline/`, `/start/`, `/arrive/`, `/complete/`). **18 unit tests** (`tests/test_ride_service.py`) — preview (pakyawan, surge), request (creates ride+leg+match_id), matching (accept/decline), progression (start/arrive/complete recomputes fare), cancellation (all states × passenger/driver/system), idempotent already-cancelled. Fixed during execution: circular import in services, duplicate serializers, missing `IsPassenger` permission, `CompleteRideSerializer`, enum value `DRIVER_EN_ROUTE` (not `EN_ROUTE`), `RideLeg` field names (`origin_location`/`dest_location`/`fare` vs `pickup`/`dropoff`/`fare_amount`), `conftest.py` fixture `fare_amount`. **Suite now 201 passed at 88% coverage.** | ✅ | `ffc274e` | — |
-| 20 | Wed 25 Nov | | | | |
+| 20 | Wed 25 Nov | **Step 3.06 — Isang Biyahe trip chain.** Executed `steps/phase-3-backend-api/06-isang-biyahe-trip-chain.md`: added `surge_multiplier` and `is_pakyawan` fields to `RideLeg` model (migration 0006). `serializers.py` → `RideLegCreateSerializer`, `RideChainRequestSerializer` with per-leg validation. `services.py` → `request_ride_chain()` (creates Ride + all RideLegs, computes per-leg fare via FareCalculator, denormalizes first/last leg to Ride pickup/dropoff, sums total fare, dispatches MatchingEngine for first leg only), `add_leg()` (only while REQUESTED, sequential leg_no, updates chain flags), `recompute_totals()` (sums leg fares, saves fare_amount/leg_count/is_trip_chain). `views.py` → `POST /api/rides/chain/` endpoint (thin wrapper over service). Added `get_total_fare()` method to `Ride` model (uses fresh queryset to avoid prefetch cache). **13 unit tests** (`tests/test_ride_chain.py`) — chain booking (2 legs, 1 leg, fare sum, denormalized fields, leg order, per-leg pakyawan/surge), validation (invalid mode, non-sequential leg_no, empty legs), add leg (allowed in REQUESTED, rejected after MATCHED), recompute totals. Fixed during execution: mode validation for duplicate mode_codes, missing `models` import in services, `get_total_fare` method, `recompute_totals` save. **Suite now 214 passed, ruff clean.** | ✅ | `d2d6402` | — |
+| 21 | Thu 26 Nov | | | | |
 | 21 | Thu 26 Nov | | | | |
 | 22 | Fri 27 Nov | | | | |
 | 23 | Sat 28 Nov | | | | |

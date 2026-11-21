@@ -52,7 +52,7 @@ comparing your class diagram to your code should find the classes.
 | ⬜ | 11 — Payment, wallet and receipt | 22 | Simulated gateway, wallet ledger, receipt issue |
 | ⬜ | 12 — Driver payout | 22 | Earnings request and simulated disbursement |
 
-**Files now exist for Steps 01–04** (links above are clickable). The remaining steps become links as they are written.
+**Files now exist for Steps 01–06** (links above are clickable). The remaining steps become links as they are written.
 
 **Days 20, 21 and 22 carry two to three steps each.** That is the roadmap's plan, not
 an accident. By then the patterns are established and each step is largely mechanical.
