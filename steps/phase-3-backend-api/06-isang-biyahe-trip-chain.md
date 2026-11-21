@@ -4,9 +4,9 @@
 |---|---|
 | **Goal** | Extend `RideService` to support multi-leg ("trip chain") bookings — a single `Ride` with 1..* `RideLeg` rows written in order, each leg potentially having a different mode and driver, with the ride's denormalized totals (`leg_count`, `is_trip_chain`, `fare_amount`) kept in sync |
 | **Day / Time** | Day 20 (Wed 25 Nov) · ~4 hours |
-| **Prerequisites** | [Step 3.03](03-fare-calculator.md) — `FareCalculator`; [Step 3.05](05-ride-lifecycle-and-cancellation.md) — `RideService` with single-leg lifecycle; `Ride` model already has `is_trip_chain`, `leg_count`, `get_total_fare()`, `recompute_chain_flags()` |
+| **Prerequisites** | [Step 3.03](03-fare-calculator.md) — `FareCalculator`; [Step 3.05](05-ride-lifecycle-and-cancellation.md) — `RideService` with single-leg lifecycle; `Ride` model already has `is_trip_chain`, `leg_count`, `recompute_chain_flags()` |
 | **Traces to** | Milestone M3's "booking" criterion · `mock1_home.png` (multi-stop booking) · D-62 (rates as data), D-66 (surge per leg), D-70 (composite key enforcement) |
-| **Produces** | `apps/rides/services.py` (extend `RideService` with `request_ride_chain()`, `add_leg()`, `recompute_totals()`), `apps/rides/serializers.py` (add `RideChainRequestSerializer`, `RideLegCreateSerializer`), `apps/rides/views.py` (extend `RideViewSet` with `/chain/` action), `tests/test_ride_chain.py` (12 tests), migrations if needed |
+| **Produces** | `apps/rides/models.py` (add `surge_multiplier`, `is_pakyawan` to `RideLeg` + `get_total_fare()` to `Ride`), `apps/rides/services.py` (extend `RideService` with `request_ride_chain()`, `add_leg()`, `recompute_totals()`), `apps/rides/serializers.py` (add `RideChainRequestSerializer`, `RideLegCreateSerializer`), `apps/rides/views.py` (extend `RideViewSet` with `/chain/` action), `tests/test_ride_chain.py` (13 tests), migration `0006` |
 
 ---
 
@@ -385,7 +385,7 @@ Also update `get_serializer_class` to handle the chain action:
 2. Paste the test block below
 3. Save
 
-Create `backend/tests/test_ride_chain.py` — 12 tests:
+Create `backend/tests/test_ride_chain.py` — 13 tests:
 
 ```python
 """Ride chain (Isang Biyahe) unit tests — multi-leg booking, totals, matching."""
@@ -774,9 +774,9 @@ pytest -q --no-cov
 ```
 
 **Expected:**
-- `test_ride_chain.py` → **12 passed**
+- `test_ride_chain.py` → **13 passed**
 - `ruff` → clean
-- Full suite → **213 passed** (201 + 12)
+- Full suite → **214 passed** (201 + 13)
 
 ---
 
@@ -829,9 +829,9 @@ Type `exit()` to leave shell.
 
 ## Verify
 
-- [ ] `pytest tests/test_ride_chain.py` → **12 passed**
+- [ ] `pytest tests/test_ride_chain.py` → **13 passed**
 - [ ] `ruff check apps tests` → clean
-- [ ] `pytest -q` → **213 passed**
+- [ ] `pytest -q` → **214 passed**
 - [ ] Chain booking creates Ride with `is_trip_chain=True`, `leg_count=N`
 - [ ] Each leg has own mode, distance, fare, surge, pakyawan flag
 - [ ] Ride.fare_amount = sum of leg.fare
@@ -848,7 +848,7 @@ Type `exit()` to leave shell.
 In `steps/PROGRESS.md`:
 
 ```markdown
-· Step 3.06 — Isang Biyahe: RideService.request_ride_chain() builds multi-leg Ride with per-leg FareCalculator, denormalized totals (fare_amount = Σ leg.fare, is_trip_chain, leg_count), first-leg matching; add_leg()/recompute_totals() for mutations; 12 tests — 213 passed.
+· Step 3.06 — Isang Biyahe: RideService.request_ride_chain() builds multi-leg Ride with per-leg FareCalculator, denormalized totals (fare_amount = Σ leg.fare, is_trip_chain, leg_count), first-leg matching; add_leg()/recompute_totals() for mutations; 13 tests — 214 passed.
 ```
 
 Commit:
