@@ -21,7 +21,8 @@ suite to **139 passing**. Next: Step 3.02, serializers, viewsets and Swagger.
 >
 > **Next action:** **Phase 3, Step 3.06** — Isang Biyahe trip chain
 > ([phase-3-backend-api/06-isang-biyahe-trip-chain.md](phase-3-backend-api/06-isang-biyahe-trip-chain.md)).
-> Step 3.05 is done: 201 tests passing, ride lifecycle complete with matching integration and cancellation policy returning `CancelResult`.
+> Step 3.05 is done and committed: 201 tests passing, ride lifecycle complete with matching integration and cancellation policy returning `CancelResult`.
+> Step 3.06 artefact is written and ready to execute.
 > The working tree is clean apart from this log update.
 >
 > **Pushed 19 Nov** — the Step 2.03 pair kept the design commit an ancestor of the code
@@ -440,7 +441,7 @@ Full step breakdown: [phase-3-backend-api/00-overview.md](phase-3-backend-api/00
 | ✅ | [03 — `FareCalculator` + unit tests](phase-3-backend-api/03-fare-calculator.md) | 17 | `[x]` 14 pure-Python tests; base+distance+booking+surge+Pakyawan+precision |
 | ✅ | [04 — `MatchingEngine`, accept/decline, timeout](phase-3-backend-api/04-matching-engine.md) | 18 | `[x]` 16 tests; geospatial search, accept/decline, D-43 timeout, polling |
 | ✅ | [05 — Ride lifecycle + cancellation policy](phase-3-backend-api/05-ride-lifecycle-and-cancellation.md) | 19 | `[x]` 18 tests; preview_fare, request_ride with matching, state machine, cancel_ride with CancelResult (fee/refund/penalty) |
-| ⬜ | 06 — Isang Biyahe trip chain | 20 | `[ ]` |
+| ⬜ | [06 — Isang Biyahe trip chain](phase-3-backend-api/06-isang-biyahe-trip-chain.md) | 20 | `[ ]` artefact written, awaiting execution |
 | ⬜ | 07 — Pakyawan grouping + fare split | 20 | `[ ]` |
 | ⬜ | 08 — Channels tracking + `simulate_driver` | 21 | `[ ]` |
 | ⬜ | 09 — SOS Bantay | 21 | `[ ]` |

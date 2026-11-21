@@ -43,8 +43,8 @@ comparing your class diagram to your code should find the classes.
 | ✅ | [02 — Serializers, viewsets and Swagger](02-serializers-viewsets-and-swagger.md) | 16 | CRUD for the core entities; `/api/docs/` renders |
 | ✅ | [03 — FareCalculator](03-fare-calculator.md) | 17 | Base fare + per-km + booking fee + Pakyawan split + surge multiplier, unit tested |
 | ✅ | [04 — MatchingEngine](04-matching-engine.md) | 18 | Radius search via geopy, accept/decline, **the no-driver timeout path** |
-| ⬜ | 05 — Ride lifecycle and cancellation | 19 | Request → match → en route → ongoing → complete, plus the cancellation fee/refund policy |
-| ⬜ | 06 — Isang Biyahe trip chain | 20 | Multi-leg booking; `RIDE_LEG` written in order; the chain totals |
+| ✅ | [05 — Ride lifecycle and cancellation](05-ride-lifecycle-and-cancellation.md) | 19 | Request → match → en route → ongoing → complete, plus the cancellation fee/refund policy |
+| ✅ | [06 — Isang Biyahe trip chain](06-isang-biyahe-trip-chain.md) | 20 | Multi-leg booking; `RIDE_LEG` written in order; the chain totals |
 | ⬜ | 07 — Pakyawan grouping | 20 | Group formation, seat capacity, `FARE_SHARE` splitting that sums exactly |
 | ⬜ | 08 — Tracking WebSockets and `simulate_driver` | 21 | Channels consumer; `TRIP_TRACKING` written live; a driver that actually moves |
 | ⬜ | 09 — SOS Bantay | 21 | Alert raised, position snapshotted, fan-out to trusted contacts |
