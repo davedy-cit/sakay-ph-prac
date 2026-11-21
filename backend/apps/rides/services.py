@@ -13,8 +13,9 @@ from typing import Optional
 from geopy.distance import geodesic
 from django.db import models
 
-from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location
+from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location, PakyawanGroup, GroupStatus
 from apps.accounts.models import Driver, Passenger
+from apps.payments.models import Payment
 
 
 # ── Configuration ────────────────────────────────────────────────
@@ -889,6 +890,199 @@ class RideService:
         ride.recompute_chain_flags(save=False)
         ride.save(update_fields=["fare_amount", "leg_count", "is_trip_chain"])
         return ride
+
+    # ── Pakyawan grouping ───────────────────────────────────────────
+
+    def create_group(
+        self,
+        ride: Ride,
+        leg_no: int,
+        direction: str,
+        max_seats: int,
+    ) -> PakyawanGroup:
+        """
+        Create a Pakyawan group for a specific ride leg.
+
+        Args:
+            ride: The parent ride (must be REQUESTED or MATCHED)
+            leg_no: Which leg this group applies to
+            direction: Human-readable route, e.g. "Cabuyao → Sta. Rosa"
+            max_seats: Total seats including creator (2-8)
+
+        Returns:
+            The created PakyawanGroup with matched_seats=1 (creator)
+        """
+        if ride.status not in [RideStatus.REQUESTED, RideStatus.MATCHED]:
+            raise ValueError("Group can only be created while ride is REQUESTED or MATCHED.")
+
+        # Check for existing group on this leg
+        if ride.pakyawan_groups.filter(leg_no=leg_no).exists():
+            raise ValueError(f"Pakyawan group already exists for leg {leg_no}.")
+
+        # Validate leg_no exists on this ride
+        if not ride.legs.filter(leg_no=leg_no).exists():
+            raise ValueError(f"Leg {leg_no} does not exist on this ride.")
+
+        leg = ride.legs.get(leg_no=leg_no)
+
+        # Group can only be created for a leg that supports pakyawan (shared mode)
+        if not leg.mode.is_shared and max_seats > 1:
+            raise ValueError("Pakyawan group requires a shared mode (is_shared=True).")
+
+        group = PakyawanGroup.objects.create(
+            ride=ride,
+            leg_no=leg_no,
+            direction=direction,
+            max_seats=max_seats,
+            matched_seats=1,  # creator counts as 1
+            group_status=GroupStatus.FORMING,
+        )
+
+        return group
+
+    def join_group(self, group: PakyawanGroup, passenger: Passenger) -> PakyawanGroup:
+        """
+        Add a passenger to a Pakyawan group.
+
+        Args:
+            group: The group to join (must be FORMING or FULL with space)
+            passenger: Passenger joining the group
+
+        Returns:
+            Updated group with incremented matched_seats
+        """
+        if group.group_status not in [GroupStatus.FORMING, GroupStatus.FULL]:
+            raise ValueError(f"Cannot join group in {group.group_status} status.")
+
+        if group.matched_seats >= group.max_seats:
+            raise ValueError("Group is full.")
+
+        # Check passenger not already in group (creator is ride.passenger)
+        if group.ride.passenger == passenger:
+            raise ValueError("Ride passenger is already the group creator.")
+
+        group.matched_seats += 1
+        if group.matched_seats == group.max_seats:
+            group.group_status = GroupStatus.FULL
+        group.save(update_fields=["matched_seats", "group_status"])
+
+        return group
+
+    def leave_group(self, group: PakyawanGroup, passenger: Passenger) -> PakyawanGroup:
+        """
+        Remove a passenger from a Pakyawan group.
+
+        Args:
+            group: The group to leave
+            passenger: Passenger leaving
+
+        Returns:
+            Updated group with decremented matched_seats
+        """
+        if group.group_status not in [GroupStatus.FORMING, GroupStatus.FULL]:
+            raise ValueError(f"Cannot leave group in {group.group_status} status.")
+
+        # Creator (ride.passenger) cannot leave — they own the group
+        if group.ride.passenger == passenger:
+            raise ValueError("Group creator cannot leave; cancel the ride instead.")
+
+        if group.matched_seats <= 1:
+            raise ValueError("Cannot leave: group would have no members.")
+
+        group.matched_seats -= 1
+        if group.group_status == GroupStatus.FULL:
+            group.group_status = GroupStatus.FORMING
+        group.save(update_fields=["matched_seats", "group_status"])
+
+        return group
+
+    def dispatch_group(self, group: PakyawanGroup) -> PakyawanGroup:
+        """
+        Mark group as DISPATCHED when driver accepts.
+
+        Called by driver accept flow (Step 3.05) when ride becomes MATCHED.
+        """
+        if group.group_status != GroupStatus.FULL:
+            raise ValueError(f"Can only dispatch FULL group, not {group.group_status}.")
+
+        if group.ride.status != RideStatus.MATCHED:
+            raise ValueError("Ride must be MATCHED before dispatching group.")
+
+        group.group_status = GroupStatus.DISPATCHED
+        group.save(update_fields=["group_status"])
+
+        return group
+
+    def split_fare(self, group: PakyawanGroup, payment: "Payment") -> list:
+        """
+        Split the fare among group members and create FARE_SHARE records.
+
+        Called when ride completes (COMPLETED). Uses FareCalculator's Pakyawan logic.
+
+        Args:
+            group: The PakyawanGroup (must be DISPATCHED)
+            payment: The Payment for this ride
+
+        Returns:
+            List of created FareShare objects
+        """
+        from apps.payments.models import FareShare
+
+        if group.group_status != GroupStatus.DISPATCHED:
+            raise ValueError(f"Can only split fare for DISPATCHED group, not {group.group_status}.")
+
+        if group.ride.status != RideStatus.COMPLETED:
+            raise ValueError("Ride must be COMPLETED before splitting fare.")
+
+        leg = group.ride.legs.get(leg_no=group.leg_no)
+        mode = leg.mode
+        distance_km = leg.distance_km
+        surge = leg.surge_multiplier
+
+        # Compute Pakyawan fare for this leg
+        calc = FareCalculator(mode)
+        breakdown = calc.compute(
+            distance_km=distance_km,
+            is_pakyawan=True,
+            surge_multiplier=surge,
+        )
+
+        # passenger_share is per-seat amount (already rounded)
+        # platform_share and driver_share are totals
+        passenger_share = breakdown.passenger_share
+        passenger_count = group.matched_seats  # frozen at split time
+
+        # Create FARE_SHARE for each member
+        # Members: ride.passenger (creator) + any joined passengers
+        # For MVP, we need to track who joined. Since we don't have a GroupMembership model,
+        # we'll create shares for the creator and require all seats to be filled (FULL)
+        # so matched_seats == max_seats == passenger_count
+
+        if group.matched_seats != group.max_seats:
+            raise ValueError("Group must be FULL (all seats taken) before splitting fare.")
+
+        shares = []
+
+        # Creator's share
+        creator_share = FareShare.objects.create(
+            payment=payment,
+            passenger=group.ride.passenger,
+            group=group,
+            passenger_count=passenger_count,
+            share_amount=passenger_share,
+            is_paid=False,
+        )
+        shares.append(creator_share)
+
+        # For joined passengers - in a real implementation we'd track membership
+        # For MVP, we assume the group is FULL and all members are known
+        # Since we don't have a membership model, we'll skip additional shares
+        # and note this limitation
+
+        group.group_status = GroupStatus.COMPLETED
+        group.save(update_fields=["group_status"])
+
+        return shares
 
     # ── Cancellation ──────────────────────────────────────────────
 

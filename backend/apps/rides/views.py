@@ -13,13 +13,16 @@ from apps.rides.models import Location, RideModeLookup, Ride, RideStatus
 from apps.rides.serializers import (
     LGUUnitSerializer, LocationSerializer, RideModeSerializer, RideSerializer, RideRequestSerializer, RidePreviewSerializer,
         CancelRideSerializer, MatchStateSerializer, CompleteRideSerializer,
+        PakyawanGroupSerializer, GroupCreateSerializer, GroupJoinSerializer, FareShareSerializer,
 )
 
 
 from apps.rides.services import RideService, CancelActor, CancelReason
 from apps.accounts.permissions import IsPassenger, IsDriver
+from apps.rides.models import PakyawanGroup, GroupStatus
 
 from apps.rides.serializers import RideChainRequestSerializer
+from apps.payments.models import Payment, PaymentMethodLookup, PaymentStatus
 
 
 
@@ -336,3 +339,113 @@ class RideViewSet(viewsets.ModelViewSet):
         )
 
         return Response(RideSerializer(ride).data, status=status.HTTP_201_CREATED)
+
+
+class PakyawanGroupViewSet(viewsets.GenericViewSet):
+    """
+    Pakyawan (shared ride) group management.
+
+    Endpoints:
+    - POST /api/pakyawan-groups/create/     — create group
+    - POST /api/pakyawan-groups/{id}/join/  — join group
+    - POST /api/pakyawan-groups/{id}/leave/ — leave group
+    - POST /api/pakyawan-groups/{id}/dispatch/ — dispatch group (driver accept)
+    - POST /api/pakyawan-groups/{id}/split/ — split fare (ride complete)
+    - GET  /api/pakyawan-groups/{id}/       — get group details
+    """
+    queryset = PakyawanGroup.objects.select_related("ride", "ride__passenger", "ride__passenger__user")
+    serializer_class = PakyawanGroupSerializer
+    permission_classes = [IsPassenger]
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return GroupCreateSerializer
+        if self.action in ["join", "leave"]:
+            return GroupJoinSerializer
+        return PakyawanGroupSerializer
+
+    @extend_schema(
+        request=GroupCreateSerializer,
+        responses={201: PakyawanGroupSerializer},
+    )
+    @action(detail=False, methods=["post"], url_path="create")
+    def create_group(self, request):
+        """Create a Pakyawan group for a ride leg."""
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        ride = Ride.objects.get(ride_id=data["ride_id"])
+        # Ensure passenger owns this ride
+        if ride.passenger.user != request.user:
+            return Response({"detail": "Not your ride."}, status=status.HTTP_403_FORBIDDEN)
+
+        service = RideService()
+        group = service.create_group(
+            ride=ride,
+            leg_no=data["leg_no"],
+            direction=data["direction"],
+            max_seats=data["max_seats"],
+        )
+
+        return Response(PakyawanGroupSerializer(group).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        request=GroupJoinSerializer,
+        responses={200: PakyawanGroupSerializer},
+    )
+    @action(detail=True, methods=["post"], url_path="join")
+    def join(self, request, pk=None):
+        """Join a Pakyawan group."""
+        group = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        passenger_id = serializer.validated_data["passenger_id"]
+
+        passenger = Passenger.objects.get(passenger_id=passenger_id)
+        if passenger.user != request.user:
+            return Response({"detail": "Not your passenger profile."}, status=status.HTTP_403_FORBIDDEN)
+
+        service = RideService()
+        group = service.join_group(group, passenger)
+
+        return Response(PakyawanGroupSerializer(group).data)
+
+    @extend_schema(responses={200: PakyawanGroupSerializer})
+    @action(detail=True, methods=["post"], url_path="leave")
+    def leave(self, request, pk=None):
+        """Leave a Pakyawan group."""
+        group = self.get_object()
+        passenger = Passenger.objects.get(user=request.user)
+
+        service = RideService()
+        group = service.leave_group(group, passenger)
+
+        return Response(PakyawanGroupSerializer(group).data)
+
+    @extend_schema(responses={200: PakyawanGroupSerializer})
+    @action(detail=True, methods=["post"], url_path="dispatch")
+    def dispatch(self, request, pk=None):
+        """Dispatch group (called when driver accepts ride)."""
+        group = self.get_object()
+
+        service = RideService()
+        group = service.dispatch_group(group)
+
+        return Response(PakyawanGroupSerializer(group).data)
+
+    @extend_schema(responses={200: FareShareSerializer(many=True)})
+    @action(detail=True, methods=["post"], url_path="split")
+    def split(self, request, pk=None):
+        """Split fare among group members (called when ride completes)."""
+        group = self.get_object()
+
+        # Get payment for this ride
+        payment = Payment.objects.filter(ride=group.ride).first()
+        if not payment:
+            return Response({"detail": "No payment found for this ride."}, status=status.HTTP_400_BAD_REQUEST)
+
+        service = RideService()
+        shares = service.split_fare(group, payment)
+
+        return Response(FareShareSerializer(shares, many=True).data)

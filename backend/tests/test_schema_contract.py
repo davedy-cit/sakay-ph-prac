@@ -108,7 +108,8 @@ def test_composite_key_is_enforced(table, columns, constraint):
         ("USER", {"phone"}),
         ("PAYMENT", {"ride_id"}),
         ("RECEIPT", {"payment_id"}),
-        ("PAKYAWAN_GROUP", {"ride_id"}),
+        # PAKYAWAN_GROUP now has unique on (ride_id, leg_no) to support per-leg groups
+        ("PAKYAWAN_GROUP", {"ride_id", "leg_no"}),
         ("SOS_ALERT", {"ride_id"}),
         ("CANCELLATION", {"ride_id"}),
         ("WALLET", {"passenger_id"}),

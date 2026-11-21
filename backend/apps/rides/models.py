@@ -449,15 +449,17 @@ class SurgePeriod(models.Model):
 class PakyawanGroup(models.Model):
     """A share-ride group. Table 13.
 
-    One per ride — ``ride`` is NOT NULL + UNIQUE, which is the 1 : 0..1 in
-    the schema. A solo ride simply has no group.
+    One per ride leg — ``ride`` + ``leg_no`` is the composite key.
+    A solo ride simply has no group. For trip chains, each leg can have
+    its own Pakyawan group.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False, db_column="group_id")
 
-    ride = models.OneToOneField(
-        Ride, on_delete=models.CASCADE, related_name="pakyawan_group", db_column="ride_id"
+    ride = models.ForeignKey(
+        Ride, on_delete=models.CASCADE, related_name="pakyawan_groups", db_column="ride_id"
     )
+    leg_no = models.SmallIntegerField(default=1, validators=[MinValueValidator(1)])
     direction = models.CharField(
         max_length=120, help_text="Human-readable route, e.g. 'Cabuyao → Sta. Rosa'."
     )
@@ -481,6 +483,9 @@ class PakyawanGroup(models.Model):
             models.CheckConstraint(
                 condition=models.Q(matched_seats__lte=models.F("max_seats")),
                 name="ck_pakyawan_seats_within_capacity",
+            ),
+            models.UniqueConstraint(
+                fields=["ride", "leg_no"], name="uq_pakyawan_group_ride_leg"
             ),
         ]
 

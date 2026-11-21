@@ -9,7 +9,8 @@ from rest_framework import serializers
 from django.core.validators import MinValueValidator, MaxValueValidator
 
 from apps.accounts.models import LGUUnit
-from apps.rides.models import Ride, RideLeg, RideModeLookup, Location
+from apps.rides.models import Ride, RideLeg, RideModeLookup, Location, RideStatus, PakyawanGroup, GroupStatus
+from apps.payments.models import FareShare
 
 
 
@@ -172,3 +173,84 @@ class RideChainRequestSerializer(serializers.Serializer):
             if not RideModeLookup.objects.filter(mode_code=leg["mode_code"]).exists():
                 raise serializers.ValidationError(f"Invalid mode_code: {leg['mode_code']}")
         return value
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Pakyawan (shared ride) serializers
+# ──────────────────────────────────────────────────────────────────────
+
+class PakyawanGroupSerializer(serializers.ModelSerializer):
+    """Read serializer for Pakyawan group."""
+    ride = RideSerializer(read_only=True)
+    creator = serializers.SerializerMethodField()
+    available_seats = serializers.SerializerMethodField()
+    group_id = serializers.UUIDField(source="id", read_only=True)
+
+    class Meta:
+        model = PakyawanGroup
+        fields = [
+            "group_id", "ride", "leg_no", "direction", "max_seats",
+            "matched_seats", "available_seats", "group_status",
+            "creator",
+        ]
+        read_only_fields = fields
+
+    def get_creator(self, obj):
+        from apps.accounts.serializers import PassengerSerializer
+        return PassengerSerializer(obj.ride.passenger).data
+
+    def get_available_seats(self, obj):
+        return obj.max_seats - obj.matched_seats
+
+
+class GroupCreateSerializer(serializers.Serializer):
+    """Create a Pakyawan group for a ride leg."""
+    ride_id = serializers.UUIDField()
+    leg_no = serializers.IntegerField(min_value=1)
+    direction = serializers.CharField(max_length=120)
+    max_seats = serializers.IntegerField(min_value=2, max_value=8)
+
+    def validate_ride_id(self, value):
+        try:
+            ride = Ride.objects.get(ride_id=value)
+        except Ride.DoesNotExist:
+            raise serializers.ValidationError("Ride not found.")
+        if ride.status not in [RideStatus.REQUESTED, RideStatus.MATCHED]:
+            raise serializers.ValidationError("Group can only be created while ride is REQUESTED or MATCHED.")
+        if hasattr(ride, "pakyawan_group"):
+            raise serializers.ValidationError("Ride already has a Pakyawan group.")
+        # Validate leg_no exists
+        leg_no = self.initial_data.get("leg_no")
+        if leg_no and not ride.legs.filter(leg_no=leg_no).exists():
+            raise serializers.ValidationError("Invalid leg_no for this ride.")
+        return value
+
+
+class GroupJoinSerializer(serializers.Serializer):
+    """Join an existing Pakyawan group."""
+    passenger_id = serializers.UUIDField()
+
+    def validate_passenger_id(self, value):
+        from apps.accounts.models import Passenger
+        try:
+            Passenger.objects.get(passenger_id=value)
+        except Passenger.DoesNotExist:
+            raise serializers.ValidationError("Passenger not found.")
+        return value
+
+
+class FareShareSerializer(serializers.ModelSerializer):
+    """Read serializer for fare share."""
+    passenger = serializers.SerializerMethodField()
+
+    class Meta:
+        model = FareShare
+        fields = [
+            "id", "payment", "passenger", "group", "passenger_count",
+            "share_amount", "is_paid",
+        ]
+        read_only_fields = fields
+
+    def get_passenger(self, obj):
+        from apps.accounts.serializers import PassengerSerializer
+        return PassengerSerializer(obj.passenger).data
