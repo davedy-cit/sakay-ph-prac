@@ -12,8 +12,8 @@ from enum import Enum
 from typing import Optional
 from geopy.distance import geodesic
 
-from apps.rides.models import RideModeLookup, get_online_drivers_with_location
-from apps.accounts.models import Driver
+from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location
+from apps.accounts.models import Driver, Passenger
 
 
 # ── Configuration ────────────────────────────────────────────────
@@ -401,4 +401,414 @@ class MatchingEngine:
         return MatchResult(
             match_id=match_id,
             status=MatchStatus(data["status"]),
+        )
+
+
+class CancelActor(Enum):
+    PASSENGER = "PASSENGER"
+    DRIVER = "DRIVER"
+    SYSTEM = "SYSTEM"
+
+
+class CancelReason(Enum):
+    PASSENGER_CHANGED_MIND = "PASSENGER_CHANGED_MIND"
+    DRIVER_UNAVAILABLE = "DRIVER_UNAVAILABLE"
+    NO_DRIVER_FOUND = "NO_DRIVER_FOUND"
+    DRIVER_TIMEOUT = "DRIVER_TIMEOUT"
+    SAFETY = "SAFETY"
+    OTHER = "OTHER"
+
+
+@dataclass(frozen=True, slots=True)
+class CancelResult:
+    """Outcome of a ride cancellation.
+
+    fee_charged: Amount the passenger owes (0 if no fee).
+    refund_amount: Amount returned to passenger (0 for cash rides).
+    driver_penalty: True if driver incurs a penalty flag.
+    message: Human-readable explanation.
+    """
+    fee_charged: Decimal
+    refund_amount: Decimal
+    driver_penalty: bool
+    message: str
+    cancelled_by: CancelActor
+    reason: CancelReason
+
+
+@dataclass(frozen=True, slots=True)
+class RidePreview:
+    """Fare preview for the passenger before booking."""
+    estimated_distance_km: Decimal
+    estimated_duration_minutes: int
+    fare_breakdown: FareBreakdown
+    surge_multiplier: Decimal
+    is_pakyawan: bool
+
+
+class RideService:
+    """
+    Orchestrates the ride lifecycle.
+
+    Flow:
+    1. preview_fare() → passenger sees cost
+    2. request_ride() → creates Ride (REQUESTED), calls MatchingEngine.find_drivers()
+    3. Passenger polls /match-state/ → MATCHED / TIMED_OUT / NO_DRIVERS
+    4. accept_match() → Ride → MATCHED, driver assigned
+    5. start_ride() → Ride → DRIVER_EN_ROUTE (driver en route to pickup)
+    6. arrive_at_pickup() → Ride → ONGOING (passenger aboard)
+    7. complete_ride() → Ride → COMPLETED
+    8. cancel_ride() at any state → CancelResult
+    """
+
+    # Cancellation fee schedule (could move to PLATFORM_CONFIG later)
+    CANCEL_FEE_REQUESTED = Decimal("0.00")
+    CANCEL_FEE_MATCHED = Decimal("50.00")
+    CANCEL_FEE_DRIVER_EN_ROUTE = Decimal("0.00")      # full fare charged via logic below
+    CANCEL_FEE_ONGOING = Decimal("0.00")       # full fare charged via logic below
+
+    def __init__(self):
+        self.matching_engine = MatchingEngine()
+
+    # ── Fare preview ──────────────────────────────────────────────
+
+    def preview_fare(
+        self,
+        pickup_lat: Decimal,
+        pickup_lng: Decimal,
+        dropoff_lat: Decimal,
+        dropoff_lng: Decimal,
+        mode: RideModeLookup,
+        is_pakyawan: bool = False,
+        surge_multiplier: Decimal = Decimal("1.00"),
+    ) -> RidePreview:
+        """
+        Compute a fare preview without creating any DB records.
+
+        Args:
+            pickup_lat/lng: Pickup coordinates.
+            dropoff_lat/lng: Dropoff coordinates.
+            mode: The ride mode (from /api/modes/<code>/).
+            is_pakyawan: True for shared ride.
+            surge_multiplier: From Bagyo Mode (Step 3.10); default 1.00.
+
+        Returns:
+            RidePreview with estimated distance, duration, and FareBreakdown.
+        """
+        # For MVP: estimated distance from Haversine straight-line * 1.3 factor
+        # In production this comes from a routing engine (OSRM, Google, etc.)
+        from geopy.distance import geodesic
+        straight_km = Decimal(str(geodesic(
+            (float(pickup_lat), float(pickup_lng)),
+            (float(dropoff_lat), float(dropoff_lng))
+        ).km))
+        estimated_km = (straight_km * Decimal("1.3")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        estimated_minutes = int((estimated_km / Decimal("20")) * 60) + 3
+
+        calc = FareCalculator(mode)
+        breakdown = calc.compute(
+            distance_km=estimated_km,
+            is_pakyawan=is_pakyawan,
+            surge_multiplier=surge_multiplier,
+        )
+
+        return RidePreview(
+            estimated_distance_km=estimated_km,
+            estimated_duration_minutes=estimated_minutes,
+            fare_breakdown=breakdown,
+            surge_multiplier=surge_multiplier,
+            is_pakyawan=is_pakyawan,
+        )
+
+    # ── Ride request (entry point) ────────────────────────────────
+
+    def request_ride(
+        self,
+        passenger: Passenger,
+        pickup_lat: Decimal,
+        pickup_lng: Decimal,
+        dropoff_lat: Decimal,
+        dropoff_lng: Decimal,
+        mode: RideModeLookup,
+        is_pakyawan: bool = False,
+        surge_multiplier: Decimal = Decimal("1.00"),
+        payment_method_code: str = "CASH",
+    ) -> Ride:
+        """
+        Create a ride request and dispatch to drivers.
+
+        Returns the Ride in REQUESTED state with a match_id for polling.
+        """
+        # 1. Compute fare preview (also gives us estimated distance)
+        preview = self.preview_fare(
+            pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
+            mode, is_pakyawan, surge_multiplier,
+        )
+
+        # 2. Create pickup/dropoff Location records
+        pickup_loc = Location.objects.create(
+            latitude=pickup_lat, longitude=pickup_lng,
+        )
+        dropoff_loc = Location.objects.create(
+            latitude=dropoff_lat, longitude=dropoff_lng,
+        )
+
+        # 3. Create the Ride (REQUESTED)
+        ride = Ride.objects.create(
+            passenger=passenger,
+            pickup_location=pickup_loc,
+            dropoff_location=dropoff_loc,
+            mode=mode,
+            status=RideStatus.REQUESTED,
+            fare_amount=preview.fare_breakdown.leg_fare,  # estimated; finalized on complete
+            surge_multiplier=surge_multiplier,
+            is_pakyawan=is_pakyawan,
+            payment_method_code=payment_method_code,
+        )
+
+        # 4. Create the first RideLeg (leg_no=1)
+        RideLeg.objects.create(
+            ride=ride,
+            leg_no=1,
+            mode=mode,
+            origin_location=pickup_loc,
+            dest_location=dropoff_loc,
+            distance_km=preview.estimated_distance_km,
+            fare=preview.fare_breakdown.leg_fare,
+        )
+
+        # 5. Dispatch to MatchingEngine
+        match_result = self.matching_engine.find_drivers(
+            pickup_lat=pickup_lat,
+            pickup_lng=pickup_lng,
+            mode=mode,
+        )
+
+        # 6. Store match_id on the ride for polling
+        ride.match_id = match_result.match_id
+        ride.save(update_fields=["match_id"])
+
+        return ride
+
+    # ── Matching callbacks (called from driver response endpoint) ──
+
+    def handle_driver_response(
+        self,
+        match_id: UUID,
+        driver: Driver,
+        accepted: bool,
+    ) -> MatchResult:
+        """
+        Process a driver's accept/decline. Called by the driver response view.
+
+        If accepted → ride moves to MATCHED, driver assigned.
+        """
+        result = self.matching_engine.handle_response(match_id, driver.user_id, accepted)
+
+        if result.status == MatchStatus.ACCEPTED:
+            # Attach driver to ride
+            ride = Ride.objects.get(match_id=match_id)
+            ride.driver = driver
+            ride.status = RideStatus.MATCHED
+            ride.save(update_fields=["driver", "status"])
+
+        return result
+
+    def check_match_timeout(self, match_id: UUID) -> MatchResult:
+        """Polling endpoint calls this. Returns TIMED_OUT when window expires."""
+        return self.matching_engine.check_timeout(match_id)
+
+    def get_match_state(self, match_id: UUID) -> MatchResult | None:
+        """Polling endpoint calls this for real-time status."""
+        return self.matching_engine.get_match_state(match_id)
+
+    # ── Ride progression ──────────────────────────────────────────
+
+    def accept_match(self, ride: Ride, driver: Driver) -> Ride:
+        """Called when driver accepts (alternative to handle_driver_response)."""
+        if ride.status != RideStatus.REQUESTED:
+            raise ValueError(f"Cannot accept match: ride is {ride.status}")
+        ride.driver = driver
+        ride.status = RideStatus.MATCHED
+        ride.save(update_fields=["driver", "status"])
+        return ride
+
+    def start_ride(self, ride: Ride) -> Ride:
+        """
+        Driver starts trip → DRIVER_EN_ROUTE (driver heading to pickup).
+        """
+        if ride.status != RideStatus.MATCHED:
+            raise ValueError(f"Cannot start ride: ride is {ride.status}")
+        if not ride.driver:
+            raise ValueError("No driver assigned")
+        ride.status = RideStatus.DRIVER_EN_ROUTE
+        ride.save(update_fields=["status"])
+        return ride
+
+    def arrive_at_pickup(self, ride: Ride) -> Ride:
+        """
+        Driver arrives at pickup, passenger boards → ONGOING.
+        """
+        if ride.status != RideStatus.DRIVER_EN_ROUTE:
+            raise ValueError(f"Cannot arrive at pickup: ride is {ride.status}")
+        ride.status = RideStatus.ONGOING
+        ride.save(update_fields=["status"])
+        return ride
+
+    def complete_ride(self, ride: Ride, actual_distance_km: Decimal) -> Ride:
+        """
+        Ride ends → COMPLETED.
+
+        Recomputes fare with actual distance (may differ from estimate).
+        """
+        if ride.status != RideStatus.ONGOING:
+            raise ValueError(f"Cannot complete ride: ride is {ride.status}")
+
+        # Recompute fare with actual distance
+        leg = ride.legs.first()  # leg_no=1 for MVP
+        calc = FareCalculator(leg.mode)
+        breakdown = calc.compute(
+            distance_km=actual_distance_km,
+            is_pakyawan=ride.is_pakyawan,
+            surge_multiplier=ride.surge_multiplier,
+        )
+
+        # Update leg with actuals
+        leg.distance_km = actual_distance_km
+        leg.fare = breakdown.leg_fare
+        leg.save(update_fields=["distance_km", "fare"])
+
+        # Update ride total
+        ride.fare_amount = breakdown.leg_fare
+        ride.status = RideStatus.COMPLETED
+        ride.save(update_fields=["fare_amount", "status"])
+
+        return ride
+
+    # ── Cancellation ──────────────────────────────────────────────
+
+    def cancel_ride(
+        self,
+        ride: Ride,
+        actor: CancelActor,
+        reason: CancelReason = CancelReason.OTHER,
+    ) -> CancelResult:
+        """
+        Cancel a ride at any state. Returns CancelResult with fee/refund.
+
+        State-specific rules:
+        - REQUESTED: no fee
+        - MATCHED: ₱50 fee (passenger) / no fee (driver)
+        - DRIVER_EN_ROUTE: full fare charged (passenger) / full fare refunded (driver)
+        - ONGOING: full fare charged
+        - COMPLETED: not allowed
+        """
+        if ride.status == RideStatus.COMPLETED:
+            return CancelResult(
+                fee_charged=Decimal("0.00"),
+                refund_amount=Decimal("0.00"),
+                driver_penalty=False,
+                message="Cannot cancel a completed ride.",
+                cancelled_by=actor,
+                reason=reason,
+            )
+
+        if ride.status == RideStatus.CANCELLED:
+            return CancelResult(
+                fee_charged=Decimal("0.00"),
+                refund_amount=Decimal("0.00"),
+                driver_penalty=False,
+                message="Ride already cancelled.",
+                cancelled_by=actor,
+                reason=reason,
+            )
+
+        fare = ride.fare_amount
+
+        # Determine fee and penalty based on state + actor
+        if actor == CancelActor.PASSENGER:
+            return self._cancel_by_passenger(ride, fare, reason)
+        elif actor == CancelActor.DRIVER:
+            return self._cancel_by_driver(ride, fare, reason)
+        else:  # SYSTEM (timeout, safety)
+            return self._cancel_by_system(ride, fare, reason)
+
+    def _cancel_by_passenger(self, ride: Ride, fare: Decimal, reason: CancelReason) -> CancelResult:
+        status = ride.status
+
+        if status == RideStatus.REQUESTED:
+            fee = Decimal("0.00")
+            message = "Cancelled before driver matched — no fee."
+            driver_penalty = False
+
+        elif status == RideStatus.MATCHED:
+            fee = self.CANCEL_FEE_MATCHED  # ₱50
+            message = f"Cancelled after driver matched — ₱{fee} fee."
+            driver_penalty = False
+
+        elif status == RideStatus.DRIVER_EN_ROUTE:
+            fee = fare  # full fare
+            message = "Cancelled while driver en route — full fare charged."
+            driver_penalty = False
+
+        elif status == RideStatus.ONGOING:
+            fee = fare  # full fare
+            message = "Cancelled during trip — full fare charged."
+            driver_penalty = False
+
+        else:
+            fee = Decimal("0.00")
+            message = "Unknown state."
+            driver_penalty = False
+
+        ride.status = RideStatus.CANCELLED
+        ride.cancellation_reason = reason.value
+        ride.cancellation_fee = fee
+        ride.save(update_fields=["status", "cancellation_reason", "cancellation_fee"])
+
+        refund = Decimal("0.00")  # cash rides: no refund; wallet/gateway handled by payment service
+        return CancelResult(
+            fee_charged=fee,
+            refund_amount=refund,
+            driver_penalty=driver_penalty,
+            message=message,
+            cancelled_by=CancelActor.PASSENGER,
+            reason=reason,
+        )
+
+    def _cancel_by_driver(self, ride: Ride, fare: Decimal, reason: CancelReason) -> CancelResult:
+        # Driver cancels: no fee to passenger, but driver gets penalty flag
+        ride.status = RideStatus.CANCELLED
+        ride.cancellation_reason = reason.value
+        ride.cancellation_fee = Decimal("0.00")
+        ride.save(update_fields=["status", "cancellation_reason", "cancellation_fee"])
+
+        # Flag driver for ops review
+        if ride.driver:
+            ride.driver.cancellation_penalty_flag = True
+            ride.driver.save(update_fields=["cancellation_penalty_flag"])
+
+        return CancelResult(
+            fee_charged=Decimal("0.00"),
+            refund_amount=fare,  # full refund if prepaid
+            driver_penalty=True,
+            message="Driver cancelled — no charge to passenger.",
+            cancelled_by=CancelActor.DRIVER,
+            reason=reason,
+        )
+
+    def _cancel_by_system(self, ride: Ride, fare: Decimal, reason: CancelReason) -> CancelResult:
+        # System cancels (timeout, safety): no fee, no driver penalty
+        ride.status = RideStatus.CANCELLED
+        ride.cancellation_reason = reason.value
+        ride.cancellation_fee = Decimal("0.00")
+        ride.save(update_fields=["status", "cancellation_reason", "cancellation_fee"])
+
+        return CancelResult(
+            fee_charged=Decimal("0.00"),
+            refund_amount=fare,
+            driver_penalty=False,
+            message=f"System cancelled: {reason.value}",
+            cancelled_by=CancelActor.SYSTEM,
+            reason=reason,
         )

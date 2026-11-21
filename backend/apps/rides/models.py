@@ -5,6 +5,7 @@ RIDE_MODE, because Vehicle in the accounts app references it.
 """
 
 import uuid
+from decimal import Decimal
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -126,6 +127,8 @@ class Ride(models.Model):
         related_name="rides",
         db_column="vehicle_id",
     )
+    # Match ID from MatchingEngine for polling driver assignment
+    match_id = models.UUIDField(null=True, blank=True, db_column="match_id")
 
     # ── Denormalized summary of the chain's first (and last) leg ──
     mode = models.ForeignKey(
@@ -153,8 +156,21 @@ class Ride(models.Model):
     is_trip_chain = models.BooleanField(default=False)
     leg_count = models.SmallIntegerField(null=True, blank=True)
 
-    fare_estimate = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True
+    fare_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0
+    )
+
+    # ── Cancellation ───────────────────────────────────────────
+    cancellation_reason = models.CharField(max_length=50, null=True, blank=True)
+    cancellation_fee = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0
+    )
+
+    # ── Ride attributes ────────────────────────────────────────
+    is_pakyawan = models.BooleanField(default=False)
+    payment_method_code = models.CharField(max_length=20, default="CASH")
+    surge_multiplier = models.DecimalField(
+        max_digits=4, decimal_places=2, default=Decimal("1.00")
     )
 
     # ── Business timestamps (not audit timestamps) ─────────────

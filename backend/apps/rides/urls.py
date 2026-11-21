@@ -1,10 +1,16 @@
-from rest_framework.routers import SimpleRouter
+from django.urls import path, include
+from rest_framework.routers import DefaultRouter
+from apps.rides.views import (
+    LocationViewSet, RideModeViewSet, LGUUnitViewSet, RideViewSet,
+)
 
-from apps.rides.views import LGUUnitViewSet, LocationViewSet, RideModeViewSet
 
-router = SimpleRouter()
-router.register("locations", LocationViewSet, basename="locations")
-router.register("modes", RideModeViewSet, basename="modes")
-router.register("lgus", LGUUnitViewSet, basename="lgus")
+router = DefaultRouter()
+router.register(r"locations", LocationViewSet, basename="location")
+router.register(r"modes", RideModeViewSet, basename="mode")
+router.register(r"lgus", LGUUnitViewSet, basename="lgu")
+router.register(r"rides", RideViewSet, basename="ride")
 
-urlpatterns = router.urls
+urlpatterns = [
+    path("", include(router.urls)),
+]

@@ -128,7 +128,7 @@ def ride(passenger, tricycle, locations):
     r = Ride.objects.create(
         passenger=passenger, mode=tricycle, pickup_location=home,
         dropoff_location=office, is_trip_chain=True,
-        status=RideStatus.ONGOING, fare_estimate=Decimal("60.00"),
+        status=RideStatus.ONGOING, fare_amount=Decimal("60.00"),
     )
     RideLeg.objects.create(
         ride=r, leg_no=1, mode=tricycle, origin_location=home,

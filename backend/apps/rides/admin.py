@@ -33,7 +33,7 @@ class RideLegInline(admin.TabularInline):
 @admin.register(Ride)
 class RideAdmin(admin.ModelAdmin):
     list_display = ["short_id", "passenger", "driver", "mode", "status",
-                    "is_trip_chain", "leg_count", "fare_estimate", "request_time"]
+                    "is_trip_chain", "leg_count", "fare_amount", "request_time"]
     list_filter = ["status", "mode", "is_trip_chain"]
     search_fields = ["id", "passenger__user__full_name", "passenger__user__phone"]
     readonly_fields = ["id", "request_time"]

@@ -195,6 +195,8 @@ class Driver(models.Model):
         max_digits=2, decimal_places=1, null=True, blank=True
     )
     total_trips = models.IntegerField(default=0)
+    # Flag set when driver cancels a matched ride — ops team reviews later.
+    cancellation_penalty_flag = models.BooleanField(default=False)
 
     class Meta:
         db_table = "DRIVER"
