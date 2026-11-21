@@ -45,14 +45,14 @@ comparing your class diagram to your code should find the classes.
 | ✅ | [04 — MatchingEngine](04-matching-engine.md) | 18 | Radius search via geopy, accept/decline, **the no-driver timeout path** |
 | ✅ | [05 — Ride lifecycle and cancellation](05-ride-lifecycle-and-cancellation.md) | 19 | Request → match → en route → ongoing → complete, plus the cancellation fee/refund policy |
 | ✅ | [06 — Isang Biyahe trip chain](06-isang-biyahe-trip-chain.md) | 20 | Multi-leg booking; `RIDE_LEG` written in order; the chain totals |
-| ⬜ | 07 — Pakyawan grouping | 20 | Group formation, seat capacity, `FARE_SHARE` splitting that sums exactly |
+| ✅ | [07 — Pakyawan grouping](07-pakyawan-grouping.md) | 20 | Group formation, seat capacity, `FARE_SHARE` splitting that sums exactly |
 | ⬜ | 08 — Tracking WebSockets and `simulate_driver` | 21 | Channels consumer; `TRIP_TRACKING` written live; a driver that actually moves |
 | ⬜ | 09 — SOS Bantay | 21 | Alert raised, position snapshotted, fan-out to trusted contacts |
 | ⬜ | 10 — Bagyo Mode | 21 | Surge windows; the multiplier applied to a leg and recorded on it |
 | ⬜ | 11 — Payment, wallet and receipt | 22 | Simulated gateway, wallet ledger, receipt issue |
 | ⬜ | 12 — Driver payout | 22 | Earnings request and simulated disbursement |
 
-**Files now exist for Steps 01–06** (links above are clickable). The remaining steps become links as they are written.
+**Files now exist for Steps 01–07** (links above are clickable). The remaining steps become links as they are written.
 
 **Days 20, 21 and 22 carry two to three steps each.** That is the roadmap's plan, not
 an accident. By then the patterns are established and each step is largely mechanical.
