@@ -9,7 +9,7 @@ from rest_framework import serializers
 from django.core.validators import MinValueValidator, MaxValueValidator
 
 from apps.accounts.models import LGUUnit
-from apps.rides.models import Ride, RideLeg, RideModeLookup, Location, RideStatus, PakyawanGroup, GroupStatus
+from apps.rides.models import Ride, RideLeg, RideModeLookup, Location, RideStatus, PakyawanGroup, GroupStatus, SurgePeriod
 from apps.payments.models import FareShare
 
 
@@ -254,3 +254,64 @@ class FareShareSerializer(serializers.ModelSerializer):
     def get_passenger(self, obj):
         from apps.accounts.serializers import PassengerSerializer
         return PassengerSerializer(obj.passenger).data
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Bagyo Mode (Surge) serializers
+# ──────────────────────────────────────────────────────────────────────
+
+class SurgePeriodSerializer(serializers.ModelSerializer):
+    """Serializer for SurgePeriod CRUD."""
+    lgu_code = serializers.CharField(source="lgu.lgu_code", read_only=True)
+    lgu_name = serializers.CharField(source="lgu.lgu_name", read_only=True)
+
+    class Meta:
+        model = SurgePeriod
+        fields = [
+            "id", "lgu_code", "lgu_name", "surge_label", "trigger_type",
+            "multiplier", "starts_at", "ends_at", "is_active",
+        ]
+        read_only_fields = ["id", "lgu_code", "lgu_name"]
+
+
+class CreateSurgePeriodSerializer(serializers.ModelSerializer):
+    """Input serializer for creating a surge period."""
+    lgu_code = serializers.CharField(required=False, allow_null=True, write_only=True)
+
+    class Meta:
+        model = SurgePeriod
+        fields = [
+            "lgu_code", "surge_label", "trigger_type",
+            "multiplier", "starts_at", "ends_at", "is_active",
+        ]
+
+    def validate_multiplier(self, value):
+        if value < Decimal("1.00"):
+            raise serializers.ValidationError("Multiplier must be >= 1.00")
+        return value
+
+    def validate(self, attrs):
+        if attrs["starts_at"] >= attrs["ends_at"]:
+            raise serializers.ValidationError("starts_at must be before ends_at")
+        return attrs
+
+    def create(self, validated_data):
+        lgu_code = validated_data.pop("lgu_code", None)
+        lgu = None
+        if lgu_code:
+            from apps.accounts.models import LGUUnit
+            try:
+                lgu = LGUUnit.objects.get(lgu_code=lgu_code)
+            except LGUUnit.DoesNotExist:
+                raise serializers.ValidationError({"lgu_code": f"LGU with code {lgu_code} not found"})
+        return SurgePeriod.objects.create(lgu=lgu, **validated_data)
+
+
+class ActiveSurgeSerializer(serializers.Serializer):
+    """Response for active surge lookup."""
+    surge_id = serializers.UUIDField(source="id")
+    surge_label = serializers.CharField()
+    trigger_type = serializers.CharField()
+    multiplier = serializers.DecimalField(max_digits=4, decimal_places=2)
+    starts_at = serializers.DateTimeField()
+    ends_at = serializers.DateTimeField()

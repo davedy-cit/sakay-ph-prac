@@ -12,8 +12,9 @@ from enum import Enum
 from typing import Optional
 from geopy.distance import geodesic
 from django.db import models
+from django.utils import timezone
 
-from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location, PakyawanGroup, GroupStatus
+from apps.rides.models import Ride, RideLeg, RideModeLookup, RideStatus, Location, get_online_drivers_with_location, PakyawanGroup, GroupStatus, SurgePeriod
 from apps.accounts.models import Driver, Passenger
 from apps.payments.models import Payment
 
@@ -482,7 +483,7 @@ class RideService:
         dropoff_lng: Decimal,
         mode: RideModeLookup,
         is_pakyawan: bool = False,
-        surge_multiplier: Decimal = Decimal("1.00"),
+        surge_multiplier: Decimal | None = None,
     ) -> RidePreview:
         """
         Compute a fare preview without creating any DB records.
@@ -492,11 +493,17 @@ class RideService:
             dropoff_lat/lng: Dropoff coordinates.
             mode: The ride mode (from /api/modes/<code>/).
             is_pakyawan: True for shared ride.
-            surge_multiplier: From Bagyo Mode (Step 3.10); default 1.00.
+            surge_multiplier: From Bagyo Mode (Step 3.10); if None, auto-lookup.
 
         Returns:
             RidePreview with estimated distance, duration, and FareBreakdown.
         """
+        # Auto-lookup surge if not provided
+        if surge_multiplier is None:
+            surge_multiplier = SurgeService.get_active_surge_multiplier(
+                pickup_lat, pickup_lng, mode.mode_code
+            )
+
         # For MVP: estimated distance from Haversine straight-line * 1.3 factor
         # In production this comes from a routing engine (OSRM, Google, etc.)
         from geopy.distance import geodesic
@@ -533,7 +540,7 @@ class RideService:
         dropoff_lng: Decimal,
         mode: RideModeLookup,
         is_pakyawan: bool = False,
-        surge_multiplier: Decimal = Decimal("1.00"),
+        surge_multiplier: Decimal | None = None,
         payment_method_code: str = "CASH",
     ) -> Ride:
         """
@@ -541,13 +548,26 @@ class RideService:
 
         Returns the Ride in REQUESTED state with a match_id for polling.
         """
+        # Auto-lookup surge if not provided
+        if surge_multiplier is None:
+            surge_multiplier = SurgeService.get_active_surge_multiplier(
+                pickup_lat, pickup_lng, mode.mode_code
+            )
+
         # 1. Compute fare preview (also gives us estimated distance)
         preview = self.preview_fare(
             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
             mode, is_pakyawan, surge_multiplier,
         )
 
-        # 2. Create pickup/dropoff Location records
+        # 2. Get active surge period for FK snapshot (if surge > 1.00)
+        surge_period = None
+        if surge_multiplier > Decimal("1.00"):
+            surge_period = SurgeService.get_active_surge_for_location(
+                pickup_lat, pickup_lng, mode.mode_code
+            )
+
+        # 3. Create pickup/dropoff Location records
         pickup_loc = Location.objects.create(
             latitude=pickup_lat, longitude=pickup_lng,
         )
@@ -555,7 +575,7 @@ class RideService:
             latitude=dropoff_lat, longitude=dropoff_lng,
         )
 
-        # 3. Create the Ride (REQUESTED)
+        # 4. Create the Ride (REQUESTED)
         ride = Ride.objects.create(
             passenger=passenger,
             pickup_location=pickup_loc,
@@ -568,7 +588,7 @@ class RideService:
             payment_method_code=payment_method_code,
         )
 
-        # 4. Create the first RideLeg (leg_no=1)
+        # 5. Create the first RideLeg (leg_no=1) with surge snapshot
         RideLeg.objects.create(
             ride=ride,
             leg_no=1,
@@ -577,6 +597,8 @@ class RideService:
             dest_location=dropoff_loc,
             distance_km=preview.estimated_distance_km,
             fare=preview.fare_breakdown.leg_fare,
+            surge_multiplier=surge_multiplier,
+            surge=surge_period,
         )
 
         # 5. Dispatch to MatchingEngine
@@ -742,7 +764,7 @@ class RideService:
 
         # Compute total fare across all legs
         total_fare = Decimal("0.00")
-        leg_objects = []  # (leg_data, mode, origin_loc, dest_loc, fare)
+        leg_objects = []  # (leg_data, mode, origin_loc, dest_loc, fare, surge, surge_period, is_pakyawan)
 
         for leg_data in legs_data:
             mode = modes[leg_data["mode_code"]]
@@ -775,7 +797,16 @@ class RideService:
                 surge_multiplier=surge,
             )
 
-            leg_objects.append((leg_data, mode, origin_loc, dest_loc, distance_km, breakdown.leg_fare, surge, is_pakyawan))
+            # Get active surge period for FK snapshot (if surge > 1.00)
+            surge_period = None
+            if surge > Decimal("1.00"):
+                surge_period = SurgeService.get_active_surge_for_location(
+                    Decimal(str(leg_data["origin_lat"])),
+                    Decimal(str(leg_data["origin_lng"])),
+                    mode.mode_code
+                )
+
+            leg_objects.append((leg_data, mode, origin_loc, dest_loc, distance_km, breakdown.leg_fare, surge, surge_period, is_pakyawan))
             total_fare += breakdown.leg_fare
 
         # Create Ride
@@ -792,7 +823,7 @@ class RideService:
         )
 
         # Create all RideLeg rows
-        for leg_data, mode, origin_loc, dest_loc, distance_km, fare, surge, is_pakyawan in leg_objects:
+        for leg_data, mode, origin_loc, dest_loc, distance_km, fare, surge, surge_period, is_pakyawan in leg_objects:
             RideLeg.objects.create(
                 ride=ride,
                 leg_no=leg_data["leg_no"],
@@ -802,6 +833,7 @@ class RideService:
                 distance_km=distance_km,
                 fare=fare,
                 surge_multiplier=surge,
+                surge=surge_period,
                 is_pakyawan=is_pakyawan,
                 status=RideStatus.REQUESTED,
             )
@@ -1211,3 +1243,126 @@ class RideService:
             cancelled_by=CancelActor.SYSTEM,
             reason=reason,
         )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Bagyo Mode (Surge) Service
+# ──────────────────────────────────────────────────────────────────────
+
+class SurgeService:
+    """Domain service for surge period operations (Bagyo Mode)."""
+
+    @staticmethod
+    def create_surge_period(
+        surge_label: str,
+        trigger_type: str,
+        multiplier: Decimal,
+        starts_at,
+        ends_at,
+        lgu_code: str | None = None,
+        is_active: bool = True,
+    ) -> SurgePeriod:
+        """
+        Create a new surge period.
+
+        Args:
+            surge_label: Human-readable label (e.g., "Bagyo: Signal No. 2")
+            trigger_type: DEMAND, WEATHER, or LGU_ADVISORY
+            multiplier: Fare multiplier (>= 1.00)
+            starts_at: Window start (timezone-aware)
+            ends_at: Window end (timezone-aware)
+            lgu_code: Optional LGU code for LGU_ADVISORY type
+            is_active: Whether the period is active
+
+        Returns:
+            Created SurgePeriod
+        """
+        from apps.accounts.models import LGUUnit
+
+        lgu = None
+        if lgu_code:
+            try:
+                lgu = LGUUnit.objects.get(lgu_code=lgu_code)
+            except LGUUnit.DoesNotExist:
+                raise ValueError(f"LGU with code {lgu_code} not found")
+
+        return SurgePeriod.objects.create(
+            lgu=lgu,
+            surge_label=surge_label,
+            trigger_type=trigger_type,
+            multiplier=multiplier,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            is_active=is_active,
+        )
+
+    @staticmethod
+    def get_active_surge_for_location(lat: Decimal, lng: Decimal, mode_code: str | None = None) -> SurgePeriod | None:
+        """
+        Get the active surge period for a given location.
+
+        Uses the SurgePeriod.active_at classmethod which:
+        - Filters by is_active=True, starts_at <= now <= ends_at
+        - Orders by multiplier descending (highest surge wins)
+        - For LGU-specific surges, matches if location's city is in LGU name
+
+        Args:
+            lat: Latitude
+            lng: Longitude
+            mode_code: Optional ride mode (not used in MVP)
+
+        Returns:
+            Active SurgePeriod with highest multiplier, or None
+        """
+        now = timezone.now()
+
+        # Get nearest location to determine city for LGU matching
+        nearest_loc = None
+        try:
+            # Try PostGIS distance if available
+            from django.contrib.gis.db.models.functions import Distance
+            from django.contrib.gis.geos import Point
+
+            point = Point(float(lng), float(lat), srid=4326)
+            nearest_loc = Location.objects.annotate(
+                distance=Distance("point", point)
+            ).order_by("distance").first()
+        except Exception:
+            # PostGIS not available — fall back to simple coordinate proximity
+            # Find location with closest lat/lng (simplified)
+            pass
+
+        lgu = None
+        if nearest_loc and nearest_loc.city:
+            # Try to find LGU with matching city name
+            from apps.accounts.models import LGUUnit
+            lgu = LGUUnit.objects.filter(lgu_name__icontains=nearest_loc.city).first()
+
+        # Use the model's active_at classmethod which handles:
+        # - time window filtering
+        # - LGU matching (specific LGU or global/lgu=null)
+        # - ordering by multiplier descending
+        return SurgePeriod.active_at(moment=now, lgu=lgu)
+
+    @staticmethod
+    def get_active_surge_multiplier(lat: Decimal, lng: Decimal, mode_code: str | None = None) -> Decimal:
+        """
+        Get the surge multiplier for a location, defaulting to 1.00.
+
+        This is the main entry point for fare preview and ride creation.
+        """
+        surge = SurgeService.get_active_surge_for_location(lat, lng, mode_code)
+        if surge:
+            return surge.multiplier
+        return Decimal("1.00")
+
+    @staticmethod
+    def deactivate_surge_period(surge_id) -> SurgePeriod | None:
+        """Soft delete: set is_active=False."""
+        try:
+            surge = SurgePeriod.objects.get(id=surge_id)
+            surge.is_active = False
+            surge.save(update_fields=["is_active"])
+            return surge
+        except SurgePeriod.DoesNotExist:
+            return None

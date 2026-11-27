@@ -141,6 +141,30 @@ class TripTrackingConsumer(AsyncWebsocketConsumer):
             "leg_no": event.get("leg_no"),
         }))
 
+    async def sos_alert(self, event):
+        """Handler for group_send SOS alert broadcasts."""
+        await self.send(text_data=json.dumps({
+            "type": "sos",
+            "alert_id": event["alert_id"],
+            "alert_type": event["alert_type"],
+            "lat": event["lat"],
+            "lng": event["lng"],
+            "status": event["status"],
+            "triggered_at": event["triggered_at"],
+            "raised_by": event["raised_by"],
+            "notified_count": event["notified_count"],
+        }))
+
+    async def sos_resolved(self, event):
+        """Handler for group_send SOS resolved broadcasts."""
+        await self.send(text_data=json.dumps({
+            "type": "sos_resolved",
+            "alert_id": event["alert_id"],
+            "status": event["status"],
+            "resolved_at": event.get("resolved_at"),
+            "response_seconds": event.get("response_seconds"),
+        }))
+
     # ──────────────────────────────────────────────────────────────
     # Database helpers (sync → async)
     # ──────────────────────────────────────────────────────────────

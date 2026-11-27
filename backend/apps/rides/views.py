@@ -4,20 +4,21 @@ from decimal import Decimal
 
 from django.db.models import ProtectedError
 from drf_spectacular.utils import extend_schema, OpenApiParameter
-from rest_framework import status, viewsets
-from rest_framework.decorators import action
+from rest_framework import status, viewsets, permissions
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
 
 from apps.accounts.models import LGUUnit, Passenger, Driver
-from apps.rides.models import Location, RideModeLookup, Ride, RideStatus
+from apps.rides.models import Location, RideModeLookup, Ride, RideStatus, SurgePeriod
 from apps.rides.serializers import (
     LGUUnitSerializer, LocationSerializer, RideModeSerializer, RideSerializer, RideRequestSerializer, RidePreviewSerializer,
         CancelRideSerializer, MatchStateSerializer, CompleteRideSerializer,
         PakyawanGroupSerializer, GroupCreateSerializer, GroupJoinSerializer, FareShareSerializer,
+        SurgePeriodSerializer, CreateSurgePeriodSerializer, ActiveSurgeSerializer,
 )
 
 
-from apps.rides.services import RideService, CancelActor, CancelReason
+from apps.rides.services import RideService, CancelActor, CancelReason, SurgeService
 from apps.accounts.permissions import IsPassenger, IsDriver
 from apps.rides.models import PakyawanGroup, GroupStatus
 
@@ -124,6 +125,11 @@ class RideViewSet(viewsets.ModelViewSet):
         passenger = Passenger.objects.get(user=request.user)
         mode = RideModeLookup.objects.get(mode_code=data["mode_code"])
 
+        # Look up active surge for pickup location
+        surge_multiplier = SurgeService.get_active_surge_multiplier(
+            data["pickup_lat"], data["pickup_lng"], mode.mode_code
+        )
+
         service = RideService()
         ride = service.request_ride(
             passenger=passenger,
@@ -133,6 +139,7 @@ class RideViewSet(viewsets.ModelViewSet):
             dropoff_lng=data["dropoff_lng"],
             mode=mode,
             is_pakyawan=data.get("is_pakyawan", False),
+            surge_multiplier=surge_multiplier,
             payment_method_code=data.get("payment_method_code", "CASH"),
         )
 
@@ -162,10 +169,15 @@ class RideViewSet(viewsets.ModelViewSet):
 
         mode = RideModeLookup.objects.get(mode_code=mode_code)
 
+        # Look up active surge for pickup location
+        surge_multiplier = SurgeService.get_active_surge_multiplier(
+            pickup_lat, pickup_lng, mode.mode_code
+        )
+
         service = RideService()
         preview = service.preview_fare(
             pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
-            mode, is_pakyawan,
+            mode, is_pakyawan, surge_multiplier,
         )
 
         return Response(RidePreviewSerializer(preview).data)
@@ -449,3 +461,79 @@ class PakyawanGroupViewSet(viewsets.GenericViewSet):
         shares = service.split_fare(group, payment)
 
         return Response(FareShareSerializer(shares, many=True).data)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Bagyo Mode (Surge) ViewSet
+# ──────────────────────────────────────────────────────────────────────
+
+class SurgePeriodViewSet(viewsets.ModelViewSet):
+    """
+    ViewSet for SurgePeriod management (admin/operations).
+
+    - GET /api/rides/surge/ — List surge periods
+    - POST /api/rides/surge/ — Create surge period
+    - GET /api/rides/surge/{id}/ — Get surge period
+    - PATCH /api/rides/surge/{id}/ — Update surge period
+    - DELETE /api/rides/surge/{id}/ — Deactivate surge period (soft delete)
+    """
+    queryset = SurgePeriod.objects.select_related("lgu").all()
+    permission_classes = [permissions.IsAuthenticated]  # In production: IsAdminUser
+
+    def get_serializer_class(self):
+        if self.action in ["create", "update", "partial_update"]:
+            return CreateSurgePeriodSerializer
+        return SurgePeriodSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        """Soft delete — set is_active=False."""
+        surge = self.get_object()
+        surge.is_active = False
+        surge.save(update_fields=["is_active"])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])  # Public endpoint for fare preview
+def active_surge(request):
+    """
+    Get active surge for a location.
+
+    Query params:
+    - lat (required): latitude
+    - lng (required): longitude
+    - mode_code (optional): ride mode code
+
+    Returns 200 with surge details or 404 if no active surge.
+    """
+    from decimal import Decimal
+
+    lat = request.query_params.get("lat")
+    lng = request.query_params.get("lng")
+    mode_code = request.query_params.get("mode_code")
+
+    if not lat or not lng:
+        return Response(
+            {"error": "lat and lng query parameters are required"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        lat = Decimal(lat)
+        lng = Decimal(lng)
+    except Exception:
+        return Response(
+            {"error": "Invalid lat/lng format"},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    surge = SurgeService.get_active_surge_for_location(lat, lng, mode_code)
+
+    if surge is None:
+        return Response(
+            {"detail": "No active surge for this location"},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    serializer = ActiveSurgeSerializer(surge)
+    return Response(serializer.data)
