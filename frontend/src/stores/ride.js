@@ -87,6 +87,35 @@ export const useRideStore = defineStore('ride', () => {
     return response.data
   }
 
+  // Payment/Rating actions
+  async function fetchPayment(rideId) {
+    const response = await api.get(`/rides/${rideId}/payment/`)
+    return response.data
+  }
+
+  async function processPayment(rideId, methodCode) {
+    const response = await api.post('/payments/', {
+      ride: rideId,
+      method_code: methodCode,
+    })
+    return response.data
+  }
+
+  async function issueReceipt(paymentId) {
+    const response = await api.post(`/payments/${paymentId}/receipt/`)
+    return response.data
+  }
+
+  async function submitRating(rideId, driverId, stars, comment) {
+    const response = await api.post('/ratings/', {
+      ride: rideId,
+      driver: driverId,
+      stars,
+      comment,
+    })
+    return response.data
+  }
+
   // Home/Booking actions
   async function fetchModes() {
     const response = await api.get('/rides/modes/')
@@ -303,6 +332,11 @@ export const useRideStore = defineStore('ride', () => {
     setPickup,
     setDropoff,
     clearBooking,
+    // Payment/Rating actions
+    fetchPayment,
+    processPayment,
+    issueReceipt,
+    submitRating,
     // Tracking WebSocket actions
     connectTracking,
     disconnectTracking,
