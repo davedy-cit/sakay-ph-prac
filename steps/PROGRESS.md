@@ -3,7 +3,7 @@
 **Project:** Sakay.ph — Isang App, Lahat ng Sakyan
 **Subject:** CCS670 Object-Oriented Software Development
 **Window:** 6 November 2026 → 6 December 2026 (31 days)
-**Today:** 28 November 2026 — calendar **Day 25**. **Phase 3 complete** (326 tests passing at 88% coverage). **Phase 4 underway** (Days 23–27): Step 4.01 complete — Vue 3 + Vite + Tailwind 4 + Pinia + Vue Router wired with role-based guards, JWT axios interceptor, shared UI components, auth screens, and placeholder views for all 4 mockups. **Step 4.05 complete** — Home/Booking screen (`mock1_home.png`) fully implemented. **Step 4.06 complete** — Tracking screen (`mock2_tracking.png`) implemented with Leaflet map, live driver position via WebSocket, driver card, SOS button, trip details bottom sheet. Build + lint pass. Next: Step 4.07 — Payment/Receipt screen (`mock3_payment.png`).
+**Today:** 28 November 2026 — calendar **Day 25**. **Phase 3 complete** (326 tests passing at 88% coverage). **Phase 4 complete** (Days 23–27): Step 4.01 — Vue scaffold + Tailwind tokens + routing; Step 4.02 — Auth screens (login/register/OTP); Step 4.03 — Shared components and design tokens; Step 4.04 — API client and Pinia stores; Step 4.05 — Home/Booking screen (`mock1_home.png`); Step 4.06 — Tracking screen (`mock2_tracking.png`); Step 4.07 — Payment/Receipt screen (`mock3_payment.png`); Step 4.08 — Driver screen (`mock4_driver.png`). Build + lint pass on all steps. Next: **Phase 5** — Integration & Testing (Day 28).
 
 > **This is a living document.** Update it at the end of every working session —
 > it takes five minutes and it is the evidence that you followed a process, which
