@@ -17,6 +17,11 @@ export const useRideStore = defineStore('ride', () => {
   const dropoff = ref({ lat: null, lng: null, address: '' })
   const isFetchingEstimate = ref(false)
 
+  // Tracking WebSocket state
+  const trackingWs = ref(null)
+  const wsConnected = ref(false)
+  const wsError = ref(null)
+
   // Getters
   const hasActiveRide = computed(() => currentRide.value !== null)
   const rideStatus = computed(() => currentRide.value?.status || null)
@@ -147,6 +152,84 @@ export const useRideStore = defineStore('ride', () => {
     fareEstimate.value = null
   }
 
+  // Tracking WebSocket actions
+  function connectTracking(rideId) {
+    if (trackingWs.value?.readyState === WebSocket.OPEN) {
+      return // Already connected
+    }
+
+    const wsBaseUrl = import.meta.env.VITE_WS_BASE_URL || 'ws://127.0.0.1:8000/ws'
+    const token = localStorage.getItem('sakay_access_token')
+    const url = `${wsBaseUrl}/tracking/${rideId}/?token=${encodeURIComponent(token)}`
+
+    trackingWs.value = new WebSocket(url)
+
+    trackingWs.value.onopen = () => {
+      wsConnected.value = true
+      wsError.value = null
+    }
+
+    trackingWs.value.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data)
+        handleTrackingMessage(data)
+      } catch (err) {
+        console.warn('Failed to parse tracking message:', err)
+      }
+    }
+
+    trackingWs.value.onclose = () => {
+      wsConnected.value = false
+      // Auto-reconnect after 3 seconds if not manually disconnected
+      if (trackingWs.value) {
+        setTimeout(() => {
+          if (currentRide.value?.id === rideId) {
+            connectTracking(rideId)
+          }
+        }, 3000)
+      }
+    }
+
+    trackingWs.value.onerror = (err) => {
+      wsError.value = err
+    }
+  }
+
+  function disconnectTracking() {
+    if (trackingWs.value) {
+      trackingWs.value.onclose = null // Prevent auto-reconnect
+      trackingWs.value.close(1000, 'Client disconnect')
+      trackingWs.value = null
+    }
+    wsConnected.value = false
+  }
+
+  function handleTrackingMessage(data) {
+    switch (data.type) {
+      case 'driver_position':
+        trackingData.value.driver = {
+          ...trackingData.value.driver,
+          location: { lat: data.lat, lng: data.lng },
+          heading: data.heading,
+          speed: data.speed,
+          last_update: data.timestamp,
+        }
+        addDriverPosition({ lat: data.lat, lng: data.lng, timestamp: data.timestamp })
+        break
+      case 'ride_status':
+        if (currentRide.value) {
+          currentRide.value.status = data.status
+        }
+        break
+      case 'leg_status':
+        if (currentRide.value?.legs) {
+          const leg = currentRide.value.legs.find(l => l.leg_no === data.leg_no)
+          if (leg) leg.status = data.status
+        }
+        break
+    }
+  }
+
   // Tracking
   function setTrackingData(data) {
     trackingData.value = data
@@ -167,6 +250,7 @@ export const useRideStore = defineStore('ride', () => {
   function clearTracking() {
     trackingData.value = { positions: [], driver: null }
     isTracking.value = false
+    disconnectTracking()
   }
 
   function setCurrentRide(ride) {
@@ -190,6 +274,10 @@ export const useRideStore = defineStore('ride', () => {
     pickup,
     dropoff,
     isFetchingEstimate,
+    // Tracking WebSocket state
+    trackingWs,
+    wsConnected,
+    wsError,
     // Getters
     hasActiveRide,
     rideStatus,
@@ -215,6 +303,9 @@ export const useRideStore = defineStore('ride', () => {
     setPickup,
     setDropoff,
     clearBooking,
+    // Tracking WebSocket actions
+    connectTracking,
+    disconnectTracking,
     // Tracking
     setTrackingData,
     addDriverPosition,
