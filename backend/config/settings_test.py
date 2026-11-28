@@ -11,15 +11,8 @@ DATABASES = {
     }
 }
 
-# Disable migrations for faster tests
-class DisableMigrations:
-    def __contains__(self, item):
-        return True
-
-    def __getitem__(self, item):
-        return None
-
-MIGRATION_MODULES = DisableMigrations()
+# Enable migrations for tests to create tables
+# MIGRATION_MODULES = DisableMigrations()  # Disabled for now
 
 # Use faster password hasher for tests
 PASSWORD_HASHERS = [

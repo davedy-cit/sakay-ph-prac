@@ -746,10 +746,71 @@ python -m pytest --tb=short
 | `apps/rides/views.py` | **Modify** — Add `SurgePeriodViewSet` and `active_surge` function view |
 | `apps/rides/urls.py` | **Modify** — Add surge routes |
 | `tests/test_bagyo_mode.py` | **Create** — comprehensive tests |
+| `tests/conftest.py` | **Create** — session-scoped fixture for ride modes |
 
 ---
 
-## 8. Notes & Gotchas
+## 8. Fixes & Errors Encountered
+
+During implementation, the following issues were encountered and fixed:
+
+### 8.1 NameError: SurgePeriod not defined in serializers.py
+- **Error**: `NameError: name 'SurgePeriod' is not defined` when importing serializers
+- **Fix**: Added `SurgePeriod` to imports from `apps.rides.models`
+
+### 8.2 NameError: SurgePeriod not defined in views.py
+- **Error**: `NameError: name 'SurgePeriod' is not defined` in views
+- **Fix**: Added `SurgePeriod` to imports from `apps.rides.models`
+
+### 8.3 LGUUnit field error: 'name' field does not exist
+- **Error**: `FieldError: Cannot resolve keyword 'name' into field. Choices are: lgu_code, lgu_name, province, region, contact_no`
+- **Fix**: Changed test fixture to use `lgu_name="Manila"` instead of `name="Manila"`
+
+### 8.4 sqlite3.OperationalError: no such table: RIDE_MODE
+- **Error**: Table missing when running tests
+- **Root Cause**: Session-scoped fixture in test file wasn't loading properly with pytest-django
+- **Fix**: Moved `ensure_ride_modes` session-scoped fixture to `tests/conftest.py` where pytest-django can properly discover it
+
+### 8.5 401 Unauthorized on surge endpoints
+- **Error**: Admin endpoints returned 401 even with authenticated client
+- **Fix**: Added `authenticated_client` fixture that creates a user and forces authentication
+
+### 8.6 TypeError: SurgePeriod() got unexpected keyword arguments: 'lgu_code'
+- **Error**: CreateSurgePeriodSerializer couldn't handle write-only `lgu_code` field
+- **Fix**: Added custom `create()` method to `CreateSurgePeriodSerializer` to pop `lgu_code`, lookup LGU, and create SurgePeriod with `lgu` FK
+
+### 8.7 lgu_name source error: "lgu.name" → Fixed to "lgu.lgu_name"
+- **Error**: `AttributeError: 'LGUUnit' object has no attribute 'name'`
+- **Fix**: Changed `SurgePeriodSerializer` field `lgu_name` source from `"lgu.name"` to `"lgu.lgu_name"`
+
+### 8.8 401 Unauthorized on active_surge endpoint
+- **Error**: GET /api/rides/surge/active/ returned 401
+- **Root Cause**: URL ordering - router URLs were catching the request before explicit path
+- **Fix**: Reordered `urlpatterns` to put explicit `path("surge/active/", ...)` BEFORE `include(router.urls)`
+
+### 8.9 AttributeError: 'SurgePeriod' object has no attribute 'surge_id'
+- **Error**: ActiveSurgeSerializer couldn't serialize `surge_id` field
+- **Fix**: Added `source="id"` to `ActiveSurgeSerializer.surge_id` field since model uses `id` as PK
+
+### 8.10 Ride surge_multiplier not applied (defaulted to 1.00)
+- **Error**: `preview_fare()` and `request_ride()` always used 1.00 multiplier instead of looking up active surge
+- **Root Cause**: Service methods had `surge_multiplier=Decimal("1.00")` as default, preventing auto-lookup
+- **Fix**: Changed defaults to `surge_multiplier=None` in `RideService.preview_fare()`, `request_ride()`, and `request_ride_chain()`, then auto-lookup via `SurgeService.get_active_surge_multiplier()` when None
+
+### 8.11 RideLeg surge_multiplier and surge FK not set
+- **Error**: Ride legs created without surge snapshot even when surge was active
+- **Fix**: Updated `RideService.request_ride()` and `request_ride_chain()` to set both `surge_multiplier` and `surge` (FK to SurgePeriod) on each RideLeg
+
+### 8.12 PostGIS not available - get_active_surge_for_location fallback
+- **Error**: `django.contrib.gis.db.backends.postgis` not available in test environment
+- **Fix**: Added try/except fallback in `SurgeService.get_active_surge_for_location()` to use simplified city-name matching when PostGIS unavailable
+
+### 8.13 Model's existing active_at classmethod handles LGU matching
+- **Note**: The `SurgePeriod.active_at()` classmethod already handles LGU matching properly using PostGIS. The service should delegate to it rather than reimplementing. The fallback logic is only for test environments without PostGIS.
+
+---
+
+## 9. Notes & Gotchas
 
 1. **Surge is snapshotted at booking** — `RideLeg.surge_multiplier` and `RideLeg.surge` (FK) record what was active *at that moment*. If the surge window closes 5 minutes later, the leg still shows the multiplier that was used.
 
