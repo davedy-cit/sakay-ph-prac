@@ -1,34 +1,74 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch, computed } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useRideStore } from '@/stores/ride'
 import { useRouter } from 'vue-router'
+import { useGeolocation } from '@/composables/useGeolocation'
 import BaseButton from '@/components/ui/BaseButton.vue'
-import ModeChip from '@/components/ui/ModeChip.vue'
 import BaseCard from '@/components/ui/BaseCard.vue'
+import ModeChip from '@/components/ui/ModeChip.vue'
+import BottomSheet from '@/components/ui/BottomSheet.vue'
 
 const authStore = useAuthStore()
 const rideStore = useRideStore()
 const router = useRouter()
+const { getCurrentLocationWithAddress, isLoading } = useGeolocation()
 
-const modes = ref([
-  { mode_code: 'CAR', mode_name: 'Car', fare_estimate: '150' },
-  { mode_code: 'TAXI', mode_name: 'Taxi', fare_estimate: '120' },
-  { mode_code: 'TRICYCLE', mode_name: 'Tricycle', fare_estimate: '50' },
-  { mode_code: 'JEEPNEY', mode_name: 'Jeepney', fare_estimate: '30' },
-  { mode_code: 'BUS', mode_name: 'Bus', fare_estimate: '40' },
-  { mode_code: 'MOTORCYCLE', mode_name: 'Motorcycle', fare_estimate: '80' },
+// Local state
+const pickupAddress = ref('')
+const dropoffAddress = ref('')
+const requesting = ref(false)
+const error = ref('')
+const showLocationSheet = ref(false)
+const locationSheetType = ref('') // 'pickup' or 'dropoff'
+const recentPlaces = ref([
+  { name: 'Home', lat: 14.5995, lng: 120.9842, address: 'Manila, Metro Manila' },
+  { name: 'Work', lat: 14.5547, lng: 121.0244, address: 'Makati, Metro Manila' },
+  { name: 'SM Mall of Asia', lat: 14.5349, lng: 120.9822, address: 'Pasay, Metro Manila' },
 ])
 
-const selectedMode = ref(null)
-const pickup = ref('')
-const dropoff = ref('')
-const isPakyawan = ref(false)
-const passengerCount = ref(1)
-const loading = ref(false)
-const showModeSheet = ref(false)
+// Debounced fare estimate
+let estimateTimeout = null
+
+// Computed from ride store
+const modes = computed(() => rideStore.modes)
+const selectedMode = computed(() => rideStore.selectedMode)
+const fareEstimate = computed(() => rideStore.fareEstimate)
+const isFetchingEstimate = computed(() => rideStore.isFetchingEstimate)
+const canRequest = computed(() => rideStore.canRequest)
+const isMultiLeg = computed(() => rideStore.isMultiLeg)
+const legCount = computed(() => rideStore.legCount)
+const savings = computed(() => rideStore.savings)
+const isSurging = computed(() => rideStore.isSurging)
+const surgeMultiplier = computed(() => rideStore.surgeMultiplier)
+
+const requestButtonText = computed(() =>
+  isMultiLeg.value ? 'Request Ride Chain' : 'Request Ride'
+)
+
+const userInitials = computed(() => {
+  const name = authStore.fullName || 'User'
+  return name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2)
+})
+
+// Debounced fare estimate fetch
+function triggerFareEstimate() {
+  if (estimateTimeout) clearTimeout(estimateTimeout)
+  estimateTimeout = setTimeout(() => {
+    rideStore.fetchFareEstimate()
+  }, 300)
+}
+
+// Watch for changes that should trigger fare estimate
+watch(
+  () => [rideStore.pickup.lat, rideStore.dropoff.lat, rideStore.selectedMode],
+  () => {
+    triggerFareEstimate()
+  }
+)
 
 onMounted(async () => {
+  // Initialize auth
   if (authStore.isAuthenticated && !authStore.user) {
     try {
       await authStore.fetchMe()
@@ -36,194 +76,328 @@ onMounted(async () => {
       authStore.logout()
     }
   }
-  // Check for active ride
+
+  // Check for active ride - redirect to tracking if exists
   try {
     await rideStore.fetchCurrentRide()
-    if (rideStore.hasActiveRide) {
-      router.push({ name: 'tracking', params: { rideId: rideStore.currentRide.id } })
+    if (rideStore.hasActiveRide && rideStore.currentRide.value?.id) {
+      router.push({ name: 'tracking', params: { rideId: rideStore.currentRide.value.id } })
+      return
     }
   } catch {
-    // No active ride
+    // No active ride, continue
+  }
+
+  // Fetch ride modes
+  try {
+    await rideStore.fetchModes()
+  } catch (err) {
+    console.error('Failed to fetch modes:', err)
+    error.value = 'Failed to load ride modes'
   }
 })
 
-function selectMode(mode) {
-  selectedMode.value = mode
-  showModeSheet.value = false
-}
-
-function openModeSheet() {
-  showModeSheet.value = true
-}
-
-async function bookRide() {
-  if (!selectedMode.value || !pickup.value || !dropoff.value) return
-
-  loading.value = true
+async function useCurrentLocation() {
   try {
-    const data = {
-      mode: selectedMode.value.mode_code,
-      pickup_location: pickup.value,
-      dropoff_location: dropoff.value,
-      is_pakyawan: isPakyawan.value,
-      passenger_count: isPakyawan.value ? passengerCount.value : 1,
-    }
-    await rideStore.requestRide(data)
-    router.push({ name: 'tracking', params: { rideId: rideStore.currentRide.id } })
-  } catch (error) {
-    console.error('Booking failed:', error)
-    alert('Failed to book ride. Please try again.')
-  } finally {
-    loading.value = false
+    error.value = ''
+    const location = await getCurrentLocationWithAddress()
+    rideStore.setPickup(location.lat, location.lng, location.address)
+    pickupAddress.value = location.address
+  } catch (err) {
+    error.value = 'Unable to get current location. Please enable location access.'
+    console.error('Geolocation error:', err)
   }
 }
 
-function goToPayment() {
-  router.push({ name: 'payment', params: { rideId: 'demo' } })
+function openPickupSearch() {
+  locationSheetType.value = 'pickup'
+  showLocationSheet.value = true
 }
 
-function goToTracking() {
-  router.push({ name: 'tracking', params: { rideId: 'demo' } })
+function openDropoffSearch() {
+  locationSheetType.value = 'dropoff'
+  showLocationSheet.value = true
 }
 
-function goToDriver() {
-  router.push({ name: 'driver' })
+function selectRecentPlace(place) {
+  if (locationSheetType.value === 'pickup') {
+    rideStore.setPickup(place.lat, place.lng, place.address)
+    pickupAddress.value = place.address
+  } else {
+    rideStore.setDropoff(place.lat, place.lng, place.address)
+    dropoffAddress.value = place.address
+  }
+  showLocationSheet.value = false
 }
 
-function logout() {
-  authStore.logout()
-  router.push({ name: 'login' })
+function handleManualAddress() {
+  const address = prompt(`Enter ${locationSheetType.value} address:`)
+  if (address) {
+    // For MVP, just use the address string and approximate coordinates
+    // In production, use a proper geocoding API
+    if (locationSheetType.value === 'pickup') {
+      rideStore.setPickup(0, 0, address)
+      pickupAddress.value = address
+    } else {
+      rideStore.setDropoff(0, 0, address)
+      dropoffAddress.value = address
+    }
+    showLocationSheet.value = false
+  }
+}
+
+async function handleRequest() {
+  if (!canRequest.value) return
+
+  error.value = ''
+  requesting.value = true
+
+  try {
+    const rideData = {
+      pickup_lat: rideStore.pickup.lat,
+      pickup_lng: rideStore.pickup.lng,
+      pickup_address: rideStore.pickup.address,
+      dropoff_lat: rideStore.dropoff.lat,
+      dropoff_lng: rideStore.dropoff.lng,
+      dropoff_address: rideStore.dropoff.address,
+      mode_code: rideStore.selectedMode,
+    }
+
+    let ride
+    if (isMultiLeg.value) {
+      // Multi-leg: use chain endpoint with legs from fare estimate
+      ride = await rideStore.requestRideChain({
+        ...rideData,
+        legs: fareEstimate.value.legs.map(leg => ({
+          mode_code: leg.mode_code,
+          pickup_lat: leg.pickup_lat,
+          pickup_lng: leg.pickup_lng,
+          dropoff_lat: leg.dropoff_lat,
+          dropoff_lng: leg.dropoff_lng,
+        })),
+      })
+    } else {
+      // Single ride
+      ride = await rideStore.requestRide(rideData)
+    }
+
+    // Navigate to tracking
+    if (ride?.id) {
+      router.push({ name: 'tracking', params: { rideId: ride.id } })
+    }
+  } catch (err) {
+    error.value = err.response?.data?.detail || 'Failed to request ride. Please try again.'
+    console.error('Request ride error:', err)
+  } finally {
+    requesting.value = false
+  }
 }
 </script>
 
 <template>
   <div class="min-h-screen bg-sakay-background flex flex-col">
     <!-- Header -->
-    <header class="bg-sakay-primary text-white px-4 py-3 flex items-center justify-between">
-      <h1 class="text-xl font-bold">Sakay.ph</h1>
-      <BaseButton variant="ghost" size="sm" @click="logout">Logout</BaseButton>
+    <header class="bg-sakay-surface border-b border-sakay-border px-4 py-3 flex items-center justify-between sticky top-0 z-10">
+      <h1 class="text-xl font-bold text-sakay-primary">Sakay.ph</h1>
+      <router-link
+        to="/profile"
+        class="w-10 h-10 rounded-full bg-sakay-primary/10 flex items-center justify-center text-sakay-primary font-medium text-sm"
+      >
+        {{ userInitials }}
+      </router-link>
     </header>
 
     <!-- Main Content -->
-    <main class="flex-1 p-4 space-y-4 overflow-y-auto">
-      <!-- User Info -->
-      <BaseCard variant="sheet" padding="md">
-        <div class="flex items-center justify-between">
+    <main class="flex-1 overflow-y-auto p-4 space-y-4 pb-28">
+      <!-- Error Banner -->
+      <div v-if="error" class="bg-red-50 border border-red-200 rounded-lg p-3 flex items-start gap-3 animate-slide-down">
+        <span class="text-red-600 text-lg">⚠️</span>
+        <span class="text-red-700 text-sm flex-1">{{ error }}</span>
+        <button @click="error = ''" class="text-red-500 hover:text-red-700">✕</button>
+      </div>
+
+      <!-- Bagyo Mode Banner (Surge) -->
+      <div v-if="isSurging" class="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-center justify-between animate-slide-down">
+        <div class="flex items-center gap-2">
+          <span class="text-amber-600 text-xl">⚡</span>
           <div>
-            <p class="text-sakay-text-muted text-sm">Logged in as</p>
-            <p class="font-semibold text-sakay-text">{{ authStore.fullName || 'Passenger' }}</p>
-            <p class="text-xs text-sakay-text-muted">{{ authStore.userId }}</p>
-          </div>
-          <div class="text-right">
-            <span class="status-pill status-pill-completed">Online</span>
+            <p class="font-semibold text-amber-800">Bagyo Mode Active</p>
+            <p class="text-xs text-amber-700">Surge pricing in effect</p>
           </div>
         </div>
-      </BaseCard>
+        <span class="bg-amber-100 text-amber-800 text-xs font-bold px-2 py-1 rounded">
+          {{ surgeMultiplier }}x fare
+        </span>
+      </div>
 
-      <!-- Mode Selection -->
-      <BaseCard variant="sheet" padding="md">
-        <h2 class="text-lg font-semibold text-sakay-text mb-3">Choose Your Ride</h2>
-        <BaseButton
-          variant="secondary"
-          class="w-full"
-          @click="openModeSheet"
-        >
-          <span class="flex items-center justify-between w-full">
-            <span>{{ selectedMode ? selectedMode.mode_name : 'Select a mode' }}</span>
-            <span>🔽</span>
-          </span>
-        </BaseButton>
-      </BaseCard>
-
-      <!-- Pickup/Dropoff -->
+      <!-- Location Input Card -->
       <BaseCard variant="sheet" padding="md">
         <div class="space-y-3">
-          <div>
-            <label class="block text-sm font-medium text-sakay-text-muted mb-1">Pickup Location</label>
-            <input
-              v-model="pickup"
-              type="text"
-              class="input-field"
-              placeholder="Enter pickup location"
-            />
+          <!-- Pickup -->
+          <div class="relative">
+            <label class="block text-xs text-sakay-text-muted mb-1">Pickup</label>
+            <div class="flex items-center gap-2">
+              <input
+                v-model="pickupAddress"
+                type="text"
+                class="input-field flex-1"
+                placeholder="Current location"
+                @click="openPickupSearch"
+                readonly
+                autocomplete="off"
+              />
+              <BaseButton variant="ghost" size="sm" @click="useCurrentLocation" aria-label="Use current location" class="flex-shrink-0">
+                <span class="text-lg">📍</span>
+              </BaseButton>
+            </div>
           </div>
+
+          <!-- Divider line with dots -->
+          <div class="relative pl-8">
+            <div class="absolute left-2 top-0 bottom-0 w-0.5 bg-sakay-border" />
+            <div class="absolute left-2 top-0 w-2 h-2 rounded-full bg-sakay-primary border-2 border-white" />
+            <div class="absolute left-2 bottom-0 w-2 h-2 rounded-full bg-sakay-primary border-2 border-white" />
+          </div>
+
+          <!-- Drop-off -->
           <div>
-            <label class="block text-sm font-medium text-sakay-text-muted mb-1">Drop-off Location</label>
+            <label class="block text-xs text-sakay-text-muted mb-1">Drop-off</label>
             <input
-              v-model="dropoff"
+              v-model="dropoffAddress"
               type="text"
               class="input-field"
-              placeholder="Enter drop-off location"
+              placeholder="Where to?"
+              @click="openDropoffSearch"
+              readonly
+              autocomplete="off"
             />
           </div>
         </div>
       </BaseCard>
 
-      <!-- Pakyawan Option -->
+      <!-- Mode Selector -->
       <BaseCard variant="sheet" padding="md">
-        <div class="flex items-center justify-between">
-          <div>
-            <p class="font-medium text-sakay-text">Pakyawan (Shared Ride)</p>
-            <p class="text-sm text-sakay-text-muted">Split fare with other passengers</p>
-          </div>
-          <label class="relative inline-flex items-center cursor-pointer">
-            <input
-              v-model="isPakyawan"
-              type="checkbox"
-              class="sr-only peer"
-            />
-            <div class="w-11 h-6 bg-sakay-border peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-sakay-primary/20 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-sakay-border after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sakay-primary"></div>
-          </label>
-        </div>
-        <div v-if="isPakyawan" class="mt-3">
-          <label class="block text-sm font-medium text-sakay-text-muted mb-1">Number of Passengers</label>
-          <input
-            v-model.number="passengerCount"
-            type="number"
-            min="2"
-            max="4"
-            class="input-field w-32"
+        <h3 class="text-sm font-semibold text-sakay-text-muted mb-3">Select Ride Mode</h3>
+        <div class="flex gap-2 overflow-x-auto pb-2 -mx-4 px-4 snap-x snap-mandatory">
+          <ModeChip
+            v-for="mode in modes"
+            :key="mode.mode_code"
+            :mode="mode"
+            :active="selectedMode === mode.mode_code"
+            @click="rideStore.selectMode(mode.mode_code)"
+            class="snap-start shrink-0"
           />
         </div>
       </BaseCard>
 
-      <!-- Book Button -->
+      <!-- Fare Estimate -->
+      <BaseCard variant="sheet" padding="md" v-if="fareEstimate">
+        <div class="flex items-center justify-between">
+          <div>
+            <p class="text-sakay-text-muted text-sm">Estimated Fare</p>
+            <p class="text-2xl font-bold text-sakay-text">₱{{ fareEstimate.fare_estimate }}</p>
+          </div>
+          <div v-if="isSurging" class="text-right">
+            <p class="text-xs text-sakay-text-muted">Surge</p>
+            <p class="font-bold text-sakay-accent">{{ surgeMultiplier }}x</p>
+          </div>
+        </div>
+        <div class="mt-2 text-xs text-sakay-text-muted">
+          ~{{ fareEstimate.distance_km }} km · {{ fareEstimate.duration_min }} min
+          <span v-if="isFetchingEstimate" class="ml-2 text-sakay-primary">⟳</span>
+        </div>
+      </BaseCard>
+
+      <!-- Isang Biyahe Banner (Multi-leg) -->
+      <div v-if="isMultiLeg" class="bg-sakay-primary/5 border border-sakay-primary/20 rounded-lg p-4 animate-slide-down">
+        <div class="flex items-start gap-3">
+          <span class="text-sakay-primary text-2xl mt-0.5">🔗</span>
+          <div class="flex-1">
+            <p class="font-semibold text-sakay-text">Isang Biyahe Available</p>
+            <p class="text-sm text-sakay-text-muted mt-1">
+              Combine {{ legCount }} legs into one trip — save ₱{{ savings }}
+            </p>
+          </div>
+          <BaseButton variant="secondary" size="sm" @click="handleRequest">Combine & Request</BaseButton>
+        </div>
+      </div>
+
+      <!-- Empty state for fare estimate -->
+      <div v-else-if="selectedMode && (!pickupAddress || !dropoffAddress)" class="text-center py-8 text-sakay-text-muted">
+        <p class="text-lg mb-1">Set pickup and drop-off to see fare estimate</p>
+        <p class="text-sm">Select your ride mode above</p>
+      </div>
+    </main>
+
+    <!-- Bottom Action Bar -->
+    <div class="fixed bottom-0 left-0 right-0 bg-sakay-surface border-t border-sakay-border p-4 pb-safe">
       <BaseButton
         variant="primary"
         size="lg"
         class="w-full"
-        :disabled="loading || !selectedMode.value || !pickup.value || !dropoff.value"
-        :loading="loading"
-        @click="bookRide"
+        :loading="requesting || isFetchingEstimate"
+        :disabled="!canRequest || requesting"
+        @click="handleRequest"
       >
-        Book Ride
+        {{ requestButtonText }}
       </BaseButton>
+    </div>
 
-      <!-- Quick Actions -->
-      <div class="pt-4 border-t border-sakay-border">
-        <p class="text-sm text-sakay-text-muted text-center mb-3">Quick Actions</p>
-        <div class="grid grid-cols-3 gap-3">
-          <BaseButton variant="secondary" @click="goToPayment">Payment</BaseButton>
-          <BaseButton variant="secondary" @click="goToTracking">Tracking</BaseButton>
-          <BaseButton variant="secondary" @click="goToDriver" v-if="authStore.isDriver">Driver</BaseButton>
-        </div>
-      </div>
-    </main>
-
-    <!-- Mode Selection Bottom Sheet -->
+    <!-- Location Search Bottom Sheet -->
     <BottomSheet
-      v-model="showModeSheet"
-      title="Select Ride Mode"
+      v-model="showLocationSheet"
+      :title="locationSheetType === 'pickup' ? 'Set Pickup Location' : 'Set Drop-off Location'"
+      showHandle
     >
-      <div class="grid grid-cols-3 gap-3">
-        <ModeChip
-          v-for="mode in modes"
-          :key="mode.mode_code"
-          :mode="mode"
-          :active="selectedMode?.mode_code === mode.mode_code"
-          @click="selectMode"
-        />
+      <div class="space-y-4">
+        <!-- Recent Places -->
+        <div>
+          <h4 class="text-sm font-semibold text-sakay-text-muted mb-3">Recent Places</h4>
+          <div class="space-y-2">
+            <div
+              v-for="place in recentPlaces"
+              :key="place.name"
+              @click="selectRecentPlace(place)"
+              class="flex items-center gap-3 p-3 bg-sakay-surface rounded-lg border border-sakay-border hover:bg-sakay-background cursor-pointer transition-colors"
+            >
+              <span class="text-xl">📍</span>
+              <div class="flex-1 min-w-0">
+                <p class="font-medium text-sakay-text truncate">{{ place.name }}</p>
+                <p class="text-xs text-sakay-text-muted truncate">{{ place.address }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="border-t border-sakay-border pt-4" />
+
+        <!-- Manual Entry -->
+        <div>
+          <h4 class="text-sm font-semibold text-sakay-text-muted mb-3">Enter Manually</h4>
+          <BaseButton variant="secondary" class="w-full" @click="handleManualAddress">
+            Type address instead
+          </BaseButton>
+        </div>
+
+        <!-- Use Current Location (only for pickup) -->
+        <div v-if="locationSheetType === 'pickup'" class="border-t border-sakay-border pt-4">
+          <BaseButton variant="primary" class="w-full" @click="useCurrentLocation" :loading="isLoading">
+            <span class="flex items-center justify-center gap-2">
+              <span>📍</span>
+              <span>Use Current Location</span>
+            </span>
+          </BaseButton>
+        </div>
       </div>
     </BottomSheet>
   </div>
 </template>
+
+<style scoped>
+@keyframes slide-down {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-slide-down { animation: slide-down 0.2s ease-out; }
+.pb-safe { padding-bottom: env(safe-area-inset-bottom, 1rem); }
+</style>
