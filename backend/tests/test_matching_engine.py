@@ -16,84 +16,16 @@ from apps.rides.services import (
 )
 
 
-# ── Fixtures ────────────────────────────────────────────────────
-
-@pytest.fixture
-def tricycle_mode(db):
-    return RideModeLookup.objects.create(
-        mode_code="TRICYCLE",
-        mode_name="Tricycle",
-        base_fare=Decimal("25.00"),
-        per_km_rate=Decimal("12.00"),
-        seat_capacity=3,
-        is_shared=False,
-        booking_fee=Decimal("3.00"),
-    )
-
-
-@pytest.fixture
-def online_driver(db, driver, tricycle_mode):
-    """Driver with vehicle, online, verified, cached location near Cabuyao."""
-    driver.is_online = True
-    driver.accreditation_status = "VERIFIED"
-    driver.save()
-
-    Vehicle.objects.create(
-        driver=driver,
-        mode=tricycle_mode,
-        plate_number="ABC 1234",
-        model="Honda TMX",
-        capacity=3,
-    )
-
-    # Cache location: Cabuyao city hall area
-    cache_driver_location(str(driver.user_id), Decimal("14.2764"), Decimal("121.1245"))
-    return driver
-
-
-@pytest.fixture
-def offline_driver(db, tricycle_mode):
-    from apps.accounts.models import User
-    user = User.objects.create_user(
-        phone="09171112222", password="test", full_name="Offline Driver",
-        user_role="DRIVER",
-    )
-    driver = Driver.objects.create(
-        user=user, license_number="N01-00-000001",
-        accreditation_status="VERIFIED", is_online=False,
-    )
-    Vehicle.objects.create(
-        driver=driver, mode=tricycle_mode,
-        plate_number="OFF 0001", model="Honda TMX", capacity=3,
-    )
-    cache_driver_location(str(driver.user_id), Decimal("14.2764"), Decimal("121.1245"))
-    return driver
-
-
-@pytest.fixture
-def faraway_driver(db, tricycle_mode):
-    """Driver 50 km away — outside radius."""
-    from apps.accounts.models import User
-    user = User.objects.create_user(
-        phone="09173334444", password="test", full_name="Faraway Driver",
-        user_role="DRIVER",
-    )
-    driver = Driver.objects.create(
-        user=user, license_number="N01-00-000002",
-        accreditation_status="VERIFIED", is_online=True,
-    )
-    Vehicle.objects.create(
-        driver=driver, mode=tricycle_mode,
-        plate_number="FAR 0001", model="Honda TMX", capacity=3,
-    )
-    # Manila area — ~50 km from Cabuyao
-    cache_driver_location(str(driver.user_id), Decimal("14.5995"), Decimal("120.9842"))
-    return driver
-
-
-@pytest.fixture
-def engine():
-    return MatchingEngine()
+# Fixtures are now provided by conftest.py:
+# - tricycle_mode, jeepney_mode, uvexpress_mode
+# - driver, driver_user, driver_with_vehicle, driver_no_vehicle
+# - online_driver, offline_driver, faraway_driver
+# - lgu_unit, lgu, accreditation
+# - location_cabuyao, location_binan
+# - ride, ride_leg
+# - payment_method, payment, wallet
+# - trusted_contact, sos_alert
+# - engine
 
 
 # ── Location cache ──────────────────────────────────────────────

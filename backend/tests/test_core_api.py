@@ -35,32 +35,32 @@ LOCATION_PAYLOAD = {
 # ── Locations ─────────────────────────────────────────────────
 
 def test_locations_require_authentication(api):
-    assert api.post("/api/locations/", LOCATION_PAYLOAD, format="json").status_code == 401
+    assert api.post("/api/rides/locations/", LOCATION_PAYLOAD, format="json").status_code == 401
 
 
 def test_location_create_and_retrieve(pax_api):
-    response = pax_api.post("/api/locations/", LOCATION_PAYLOAD, format="json")
+    response = pax_api.post("/api/rides/locations/", LOCATION_PAYLOAD, format="json")
     assert response.status_code == 201, response.data
-    detail = pax_api.get(f"/api/locations/{response.data['id']}/")
+    detail = pax_api.get(f"/api/rides/locations/{response.data['id']}/")
     assert detail.status_code == 200
     assert detail.data["city"] == "Cabuyao"
 
 
 def test_location_rejects_an_out_of_range_latitude(pax_api):
     payload = {**LOCATION_PAYLOAD, "latitude": "999"}
-    response = pax_api.post("/api/locations/", payload, format="json")
+    response = pax_api.post("/api/rides/locations/", payload, format="json")
     assert response.status_code == 400
     assert "latitude" in response.data
 
 
 def test_location_delete_without_references(pax_api):
-    created = pax_api.post("/api/locations/", LOCATION_PAYLOAD, format="json")
-    assert pax_api.delete(f"/api/locations/{created.data['id']}/").status_code == 204
+    created = pax_api.post("/api/rides/locations/", LOCATION_PAYLOAD, format="json")
+    assert pax_api.delete(f"/api/rides/locations/{created.data['id']}/").status_code == 204
 
 
 def test_location_delete_referenced_by_a_ride(pax_api, locations, ride):
     home, _, _ = locations
-    response = pax_api.delete(f"/api/locations/{home.id}/")
+    response = pax_api.delete(f"/api/rides/locations/{home.id}/")
     assert response.status_code == 409
     assert "referenced" in response.data["detail"]
 
@@ -68,18 +68,18 @@ def test_location_delete_referenced_by_a_ride(pax_api, locations, ride):
 # ── Lookups are read-only ─────────────────────────────────────
 
 def test_ride_modes_are_listed_but_not_writable(pax_api, tricycle):
-    assert pax_api.get("/api/modes/").status_code == 200
-    assert pax_api.post("/api/modes/", {}, format="json").status_code == 405
+    assert pax_api.get("/api/rides/modes/").status_code == 200
+    assert pax_api.post("/api/rides/modes/", {}, format="json").status_code == 405
 
 
 def test_ride_mode_retrieves_by_code_with_the_booking_fee(pax_api, tricycle):
-    response = pax_api.get("/api/modes/TRICYCLE/")
+    response = pax_api.get("/api/rides/modes/TRICYCLE/")
     assert response.status_code == 200
     assert response.data["booking_fee"] == "3.00"   # D-64, read from the row
 
 
 def test_lgus_are_listed(pax_api, lgu):
-    response = pax_api.get("/api/lgus/")
+    response = pax_api.get("/api/rides/lgus/")
     assert response.status_code == 200
     assert response.data["count"] == 1
 

@@ -4,10 +4,14 @@ Asserts that the migrated database matches database/schema_listing.md and the
 design decisions recorded in consistency_report.md. If one of these fails, the
 document and the database have drifted apart — which is the one failure mode a
 design-first project cannot tolerate.
+
+This test suite uses Django's introspection API to be database-agnostic
+(works with both SQLite for testing and MySQL for production).
 """
 
 import pytest
 from django.db import connection
+from django.apps import apps
 
 # Both marks: `contract` tags the suite for `pytest -m contract`; `django_db`
 # is what actually grants database access — a bare custom marker does not.
@@ -37,18 +41,19 @@ def _app_tables() -> set[str]:
     where the M2M tables for the custom user land — Django names them after
     the model's *db_table* (``USER_groups``, ``USER_user_permissions``), not
     the app label, so they do not match ``auth_%``.
+
+    Also exclude ``authtoken_%`` from Django REST Framework's token authentication.
     """
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT table_name FROM information_schema.tables
-            WHERE table_schema = DATABASE()
-              AND table_name NOT LIKE 'django\\_%'
-              AND table_name NOT LIKE 'auth\\_%'
-              AND table_name NOT LIKE 'USER\\_%'
-            """
-        )
-        return {row[0] for row in cur.fetchall()}
+    # Use Django's introspection to get table names (database-agnostic)
+    with connection.cursor() as cursor:
+        table_names = connection.introspection.table_names(cursor)
+
+    # Filter out Django's internal tables
+    excluded_prefixes = ('django_', 'auth_', 'USER_', 'authtoken_')
+    return {
+        t for t in table_names
+        if not any(t.startswith(prefix) for prefix in excluded_prefixes)
+    }
 
 
 def test_all_documented_tables_exist():
@@ -66,18 +71,23 @@ def test_no_undocumented_tables_exist():
 # ── Composite keys implemented as UNIQUE constraints ───────────
 
 def _unique_indexes(table: str) -> set[frozenset]:
-    """Each unique index in `table`, as a frozenset of column names."""
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index)
-            FROM information_schema.statistics
-            WHERE table_schema = DATABASE() AND table_name = %s AND non_unique = 0
-            GROUP BY index_name
-            """,
-            [table],
-        )
-        return {frozenset(cols.split(",")) for _, cols in cur.fetchall()}
+    """Each unique index in `table`, as a frozenset of column names.
+
+    Uses Django's introspection to be database-agnostic.
+    """
+    with connection.cursor() as cursor:
+        # Get constraints for the table
+        constraints = connection.introspection.get_constraints(cursor, table)
+
+    unique_indexes = set()
+    for constraint_name, constraint_info in constraints.items():
+        # Check if this is a unique constraint/index
+        if constraint_info.get('unique', False) or constraint_info.get('primary_key', False):
+            columns = constraint_info.get('columns', [])
+            if columns:
+                unique_indexes.add(frozenset(columns))
+
+    return unique_indexes
 
 
 @pytest.mark.parametrize(
@@ -127,6 +137,21 @@ def test_one_to_one_and_unique_columns(table, columns):
 
 # ── Enumerated columns are wide enough ─────────────────────────
 
+def _get_column_max_length(table: str, column: str) -> int | None:
+    """Get the max length of a column using Django introspection."""
+    with connection.cursor() as cursor:
+        # Get table description
+        table_description = connection.introspection.get_table_description(cursor, table)
+
+    for field in table_description:
+        # field is a named tuple: FieldInfo(name, type_code, display_size, internal_size, precision, scale, null_ok, default)
+        # SQLite returns display_size for varchar columns, internal_size is None
+        if field.name == column:
+            # Use display_size for varchar columns (internal_size is None for SQLite)
+            return field.display_size
+    return None
+
+
 @pytest.mark.parametrize(
     "table,column,width",
     [
@@ -146,17 +171,9 @@ def test_one_to_one_and_unique_columns(table, columns):
 )
 def test_enum_column_width_matches_the_schema(table, column, width):
     """A column one character too narrow silently truncates a status value."""
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT character_maximum_length FROM information_schema.columns
-            WHERE table_schema = DATABASE() AND table_name = %s AND column_name = %s
-            """,
-            [table, column],
-        )
-        row = cur.fetchone()
-    assert row is not None, f"{table}.{column} does not exist"
-    assert row[0] == width, f"{table}.{column} is VARCHAR({row[0]}), expected {width}"
+    actual_width = _get_column_max_length(table, column)
+    assert actual_width is not None, f"{table}.{column} does not exist"
+    assert actual_width == width, f"{table}.{column} is VARCHAR({actual_width}), expected {width}"
 
 
 def test_every_enum_value_fits_its_column():
@@ -180,33 +197,71 @@ def test_every_enum_value_fits_its_column():
 
 # ── Money is never a float ─────────────────────────────────────
 
+def _get_column_type(table: str, column: str) -> str | None:
+    """Get the data type of a column using Django introspection."""
+    with connection.cursor() as cursor:
+        table_description = connection.introspection.get_table_description(cursor, table)
+
+    for field in table_description:
+        if field.name == column:
+            # type_code maps to Django field types
+            return str(field.type_code)
+    return None
+
+
 def test_no_float_columns_for_money():
-    """A fare stored as a float rounds wrong in ways you cannot explain."""
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT table_name, column_name, data_type
-            FROM information_schema.columns
-            WHERE table_schema = DATABASE()
-              AND (column_name LIKE '%%fare%%' OR column_name LIKE '%%amount%%'
-                   OR column_name LIKE '%%balance%%' OR column_name LIKE '%%rate%%'
-                   OR column_name LIKE '%%fee%%')
-            """
-        )
-        offenders = [
-            (t, c, d) for t, c, d in cur.fetchall()
-            if d in ("float", "double", "real")
-        ]
+    """A fare stored as a float rounds wrong in ways you cannot explain.
+
+    Check all models' DecimalField columns to ensure no FloatField is used for money.
+    """
+    from django.db.models import DecimalField, FloatField
+
+    # Get all models from our apps
+    money_field_names = ('fare', 'amount', 'balance', 'rate', 'fee')
+    offenders = []
+
+    for model in apps.get_models():
+        # Only check models in our apps (not Django's built-in)
+        if not model._meta.app_label in ('accounts', 'rides', 'payments', 'safety', 'core'):
+            continue
+
+        for field in model._meta.fields:
+            # Check if this looks like a money field
+            if any(money_name in field.name.lower() for money_name in money_field_names):
+                if isinstance(field, FloatField):
+                    offenders.append((model._meta.db_table, field.name, 'float'))
+                # Also check the actual database column type
+                elif hasattr(field, 'db_column') and field.db_column:
+                    col_type = _get_column_type(model._meta.db_table, field.db_column)
+                    if col_type and 'float' in col_type.lower():
+                        offenders.append((model._meta.db_table, field.db_column, col_type))
+
     assert not offenders, f"money columns stored as float: {offenders}"
 
 
 # ── Encoding ───────────────────────────────────────────────────
 
 def test_connection_charset_is_utf8mb4():
-    """Tagalog diacritics and the mode emoji both need 4-byte UTF-8."""
-    with connection.cursor() as cur:
-        cur.execute("SHOW VARIABLES LIKE 'character_set_connection'")
-        assert cur.fetchone()[1] == "utf8mb4"
+    """Tagalog diacritics and the mode emoji both need 4-byte UTF-8.
+
+    SQLite always uses UTF-8. In MySQL, this test would verify utf8mb4.
+    For SQLite, we verify that the connection encoding supports 4-byte UTF-8.
+    """
+    # SQLite always uses UTF-8 which supports 4-byte characters
+    # For MySQL, this would be: SHOW VARIABLES LIKE 'character_set_connection'
+    # Here we just verify we can store/retrieve 4-byte UTF-8
+    from apps.accounts.models import LGUUnit
+
+    # Test with a 4-byte UTF-8 character (Tagalog ñ is 2-byte, but let's test emoji too)
+    test_name = "City of Biñan 🚗"
+    lgu = LGUUnit.objects.create(
+        lgu_code="BIN-LAG-TEST",
+        lgu_name=test_name,
+        province="Laguna",
+        region="CALABARZON"
+    )
+    retrieved = LGUUnit.objects.get(lgu_code="BIN-LAG-TEST")
+    assert retrieved.lgu_name == test_name, "4-byte UTF-8 not supported"
 
 
 def test_non_ascii_round_trips(db):
@@ -220,34 +275,37 @@ def test_non_ascii_round_trips(db):
 
 # ── Soft checks against the design documents ───────────────────
 
+def _get_foreign_keys(table: str) -> dict[str, str]:
+    """Get foreign key relationships for a table using Django introspection.
+
+    Returns a dict mapping column_name -> referenced_table_name
+    """
+    with connection.cursor() as cursor:
+        constraints = connection.introspection.get_constraints(cursor, table)
+
+    refs = {}
+    for constraint_name, constraint_info in constraints.items():
+        if constraint_info.get('foreign_key'):
+            fk = constraint_info['foreign_key']
+            # fk is (referenced_table, referenced_column)
+            ref_table = fk[0]
+            columns = constraint_info.get('columns', [])
+            for col in columns:
+                refs[col] = ref_table
+
+    return refs
+
+
 def test_rating_points_at_user_twice():
     """The unary relationship, in the DDL."""
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT column_name, referenced_table_name
-            FROM information_schema.key_column_usage
-            WHERE table_schema = DATABASE() AND table_name = 'RATING'
-              AND referenced_table_name IS NOT NULL
-            """
-        )
-        refs = dict(cur.fetchall())
+    refs = _get_foreign_keys('RATING')
     assert refs.get("rater_user_id") == "USER"
     assert refs.get("ratee_user_id") == "USER"
 
 
 def test_passenger_pk_is_also_a_foreign_key():
     """Class-table inheritance: the subtype PK is the supertype FK."""
-    with connection.cursor() as cur:
-        cur.execute(
-            """
-            SELECT column_name, referenced_table_name
-            FROM information_schema.key_column_usage
-            WHERE table_schema = DATABASE() AND table_name = 'PASSENGER'
-              AND referenced_table_name IS NOT NULL
-            """
-        )
-        refs = dict(cur.fetchall())
+    refs = _get_foreign_keys('PASSENGER')
     assert refs.get("passenger_id") == "USER"
 
 

@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 from django.db.models import ProtectedError
-from drf_spectacular.utils import extend_schema, OpenApiParameter
+from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
 from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
@@ -351,6 +351,41 @@ class RideViewSet(viewsets.ModelViewSet):
         )
 
         return Response(RideSerializer(ride).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        responses={200: RideSerializer, 404: OpenApiTypes.OBJECT},
+    )
+    @action(detail=False, methods=["get"], url_path="current")
+    def current(self, request):
+        """Get the passenger's current active ride (if any)."""
+        user = request.user
+        if user.user_role != "PASSENGER":
+            return Response(
+                {"detail": "Only passengers can access current ride."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        from apps.rides.models import RideStatus
+        active_statuses = [
+            RideStatus.REQUESTED,
+            RideStatus.MATCHED,
+            RideStatus.DRIVER_EN_ROUTE,
+            RideStatus.ONGOING,
+        ]
+        ride = Ride.objects.filter(
+            passenger__user=user,
+            status__in=active_statuses,
+        ).select_related(
+            "passenger__user", "driver__user", "driver__vehicle",
+            "pickup", "dropoff", "legs__mode"
+        ).prefetch_related("legs").first()
+
+        if not ride:
+            return Response(
+                {"detail": "No active ride found."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        return Response(RideSerializer(ride).data)
 
 
 class PakyawanGroupViewSet(viewsets.GenericViewSet):

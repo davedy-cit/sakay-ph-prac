@@ -5,8 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from apps.accounts.models import User, Passenger, Driver, Vehicle
-from apps.rides.models import RideModeLookup, RideStatus
+from apps.rides.models import RideStatus
 from apps.rides.services import (
     RideService,
     RidePreview,
@@ -16,63 +15,15 @@ from apps.rides.services import (
 from apps.rides.services import MatchingEngine, MatchResult, MatchStatus
 
 
-# ── Fixtures ────────────────────────────────────────────────────────
-
-@pytest.fixture
-def tricycle_mode(db):
-    return RideModeLookup.objects.create(
-        mode_code="TRICYCLE",
-        mode_name="Tricycle",
-        base_fare=Decimal("25.00"),
-        per_km_rate=Decimal("12.00"),
-        seat_capacity=3,
-        is_shared=False,
-        booking_fee=Decimal("3.00"),
-    )
-
-
-@pytest.fixture
-def passenger_user(db):
-    return User.objects.create_user(
-        phone="09170000001", password="test", full_name="Test Passenger",
-        user_role="PASSENGER",
-    )
-
-
-@pytest.fixture
-def passenger(db, passenger_user):
-    return Passenger.objects.create(user=passenger_user)
-
-
-@pytest.fixture
-def driver_user(db):
-    return User.objects.create_user(
-        phone="09170000002", password="test", full_name="Test Driver",
-        user_role="DRIVER",
-    )
-
-
-@pytest.fixture
-def driver(db, driver_user, tricycle_mode):
-    driver = Driver.objects.create(
-        user=driver_user, license_number="N01-00-000001",
-        accreditation_status="VERIFIED", is_online=True,
-    )
-    Vehicle.objects.create(
-        driver=driver, mode=tricycle_mode,
-        plate_number="ABC 1234", model="Honda TMX", capacity=3,
-    )
-    return driver
-
-
-@pytest.fixture
-def service():
-    return RideService()
-
-
-@pytest.fixture
-def matching_engine():
-    return MatchingEngine()
+# Fixtures are provided by conftest.py:
+# - tricycle_mode, jeepney_mode, uvexpress_mode
+# - passenger_user, passenger, passenger2, passenger3
+# - driver_user, driver, driver_with_vehicle, driver_no_vehicle
+# - online_driver, offline_driver, faraway_driver
+# - location_cabuyao, location_binan, locations
+# - ride, ride_leg, ride_with_leg
+# - service (RideService), engine (MatchingEngine)
+# - payment_method, payment, wallet
 
 
 # ── Preview ────────────────────────────────────────────────────────

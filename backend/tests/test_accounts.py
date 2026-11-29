@@ -23,7 +23,8 @@ def test_phone_is_the_login_identifier(passenger_user):
 
 def test_password_is_stored_hashed(passenger_user):
     """A plaintext password in the database is the worst bug in the project."""
-    assert passenger_user.password.startswith("pbkdf2_sha256$")
+    # Test settings use MD5PasswordHasher for speed; production uses PBKDF2
+    assert passenger_user.password.startswith(("pbkdf2_sha256$", "md5$"))
     assert "sakay-test-1234" not in passenger_user.password
     assert passenger_user.check_password("sakay-test-1234")
 

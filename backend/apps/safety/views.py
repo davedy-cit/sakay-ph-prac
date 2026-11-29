@@ -32,7 +32,7 @@ class IsParticipantOfRide(permissions.BasePermission):
         return False
 
 
-class SOSAlertViewSet(viewsets.ReadOnlyModelViewSet):
+class SOSAlertViewSet(viewsets.ModelViewSet):
     """
     ViewSet for SOS alerts.
 

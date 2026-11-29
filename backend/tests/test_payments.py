@@ -37,15 +37,15 @@ def test_cash_payment_needs_no_wallet(ride, passenger, cash):
     assert p.wallet is None
 
 
-def test_wallet_balance_cannot_go_negative(passenger):
+def test_wallet_balance_cannot_go_negative(passenger, wallet):
     """The safety net for every money bug."""
     with pytest.raises(IntegrityError):
         with transaction.atomic():
-            Wallet.objects.filter(pk=passenger.wallet.pk).update(balance=Decimal("-1.00"))
+            Wallet.objects.filter(pk=wallet.pk).update(balance=Decimal("-1.00"))
 
 
-def test_wallet_txn_records_the_running_balance(passenger, payment):
-    w = passenger.wallet
+def test_wallet_txn_records_the_running_balance(passenger, payment, wallet):
+    w = wallet
     w.balance = w.balance - Decimal("33.34")
     w.save(update_fields=["balance", "updated_at"])
     txn = WalletTxn.objects.create(wallet=w, payment=payment, txn_type=TxnType.DEDUCT,
@@ -55,9 +55,9 @@ def test_wallet_txn_records_the_running_balance(passenger, payment):
     assert txn.balance_after == w.balance == Decimal("466.66")
 
 
-def test_wallet_with_ledger_entries_cannot_be_deleted(passenger, payment):
+def test_wallet_with_ledger_entries_cannot_be_deleted(passenger, payment, wallet):
     """The ledger is the audit trail — PROTECT, not CASCADE."""
-    w = passenger.wallet
+    w = wallet
     WalletTxn.objects.create(wallet=w, payment=payment, txn_type=TxnType.DEDUCT,
                              amount=Decimal("10.00"), balance_after=Decimal("490.00"))
     with pytest.raises(Exception):

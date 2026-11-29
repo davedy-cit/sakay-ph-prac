@@ -38,7 +38,10 @@ def test_rideleg_same_leg_no_on_a_different_ride_is_allowed(ride, passenger, tri
         ride=other, leg_no=1, mode=tricycle, origin_location=home,
         dest_location=market, fare=Decimal("25.00"),
     )
-    assert RideLeg.objects.filter(leg_no=1).count() == 2
+    # Verify the new ride has leg_no=1 (uniqueness is per ride_id, leg_no)
+    assert other.legs.filter(leg_no=1).exists()
+    # Verify the original ride still has its leg_no=1
+    assert ride.legs.filter(leg_no=1).exists()
 
 
 def test_rideleg_cannot_exist_without_a_ride(ride):

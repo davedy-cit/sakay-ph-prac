@@ -12,6 +12,8 @@ from apps.accounts.models import User, Passenger, Driver
 from apps.core.enums import UserRole, SOSStatus, DeliveryStatus, RideMode
 from apps.safety.services import SOSService
 
+pytestmark = pytest.mark.django_db
+
 
 @pytest.fixture
 def api_client():
