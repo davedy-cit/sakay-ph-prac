@@ -199,12 +199,9 @@ async function handleRequest() {
     <!-- Header -->
     <header class="bg-sakay-surface border-b border-sakay-border px-4 py-3 flex items-center justify-between sticky top-0 z-10">
       <h1 class="text-xl font-bold text-sakay-primary">Sakay.ph</h1>
-      <router-link
-        to="/profile"
-        class="w-10 h-10 rounded-full bg-sakay-primary/10 flex items-center justify-center text-sakay-primary font-medium text-sm"
-      >
+      <div class="w-10 h-10 rounded-full bg-sakay-primary/10 flex items-center justify-center text-sakay-primary font-medium text-sm">
         {{ userInitials }}
-      </router-link>
+      </div>
     </header>
 
     <!-- Main Content -->

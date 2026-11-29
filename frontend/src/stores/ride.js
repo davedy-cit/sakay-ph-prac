@@ -51,8 +51,10 @@ export const useRideStore = defineStore('ride', () => {
       currentRide.value = response.data
       return response.data
     } catch (error) {
-      if (error.response?.status === 404) {
+      // Handle 404 (no active ride) and 403 (not a passenger) gracefully
+      if (error.response?.status === 404 || error.response?.status === 403) {
         currentRide.value = null
+        return null
       }
       throw error
     }

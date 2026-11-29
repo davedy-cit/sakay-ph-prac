@@ -1,6 +1,8 @@
 <script setup>
-defineProps({
-  mode: { type: Object, required: true }, // { mode_code, mode_name, icon, fare_estimate }
+import { computed } from 'vue'
+
+const props = defineProps({
+  mode: { type: Object, required: false, default: () => ({}) }, // { mode_code, mode_name, icon, fare_estimate }
   active: { type: Boolean, default: false },
   onClick: { type: Function, required: false },
 })
@@ -13,21 +15,28 @@ const modeIcons = {
   BUS: '🚌',
   MOTORCYCLE: '🏍️',
 }
+
+// Safe getters to prevent null reference errors
+const modeCode = computed(() => props.mode?.mode_code || '')
+const modeName = computed(() => props.mode?.mode_name || '')
+const fareEstimate = computed(() => props.mode?.fare_estimate)
+const icon = computed(() => modeIcons[modeCode.value] || '🚗')
 </script>
 
 <template>
   <button
-    @click="onClick?.(mode)"
+    v-if="modeCode"
+    @click="props.onClick?.(props.mode)"
     :class="[
       'mode-chip',
-      { 'mode-chip-active': active },
+      { 'mode-chip-active': props.active },
     ]"
     type="button"
   >
-    <span>{{ modeIcons[mode.mode_code] || '🚗' }}</span>
-    <span>{{ mode.mode_name }}</span>
-    <span v-if="mode.fare_estimate" class="text-sakay-primary font-semibold">
-      ₱{{ mode.fare_estimate }}
+    <span>{{ icon }}</span>
+    <span>{{ modeName }}</span>
+    <span v-if="fareEstimate" class="text-sakay-primary font-semibold">
+      ₱{{ fareEstimate }}
     </span>
   </button>
 </template>

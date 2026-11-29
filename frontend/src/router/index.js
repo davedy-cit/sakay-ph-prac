@@ -63,7 +63,7 @@ const router = createRouter({
 })
 
 // Global navigation guards
-router.beforeEach(async (to, from, next) => {
+router.beforeEach(async (to, _from) => {
   const authStore = useAuthStore()
 
   // Initialize auth from localStorage on first load
@@ -80,21 +80,19 @@ router.beforeEach(async (to, from, next) => {
   const requiredRole = to.meta.role
 
   if (requiresAuth && !authStore.isAuthenticated) {
-    next({ name: 'login', query: { redirect: to.fullPath } })
-    return
+    return { name: 'login', query: { redirect: to.fullPath } }
   }
 
   if (guestOnly && authStore.isAuthenticated) {
-    next({ name: 'home' })
-    return
+    return { name: 'home' }
   }
 
   if (requiredRole && authStore.user?.user_role !== requiredRole) {
-    next({ name: 'home' })
-    return
+    return { name: 'home' }
   }
 
-  next()
+  // Allow navigation
+  return true
 })
 
 export default router

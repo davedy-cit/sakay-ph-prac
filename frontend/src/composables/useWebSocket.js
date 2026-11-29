@@ -170,6 +170,7 @@ export function useRideTracking(rideId) {
     reconnect: true,
     reconnectInterval: 2000,
     maxReconnectAttempts: 15,
+    onMessage: handleMessage,
   })
 
   // Tracking-specific state
